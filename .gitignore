@@ -28,3 +28,6 @@ dist-ssr
 
 # Tauri build output
 src-tauri/target/
+
+# Local release artifacts
+release/

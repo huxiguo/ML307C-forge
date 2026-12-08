@@ -38,7 +38,14 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
-产物在 `src-tauri/target/release/bundle/`（MSI / NSIS）。README 与 `src-tauri/resources/` 中的引擎 DLL、驱动会随包分发。
+产物：
+
+- MSI：`src-tauri/target/release/bundle/msi/GB05 Forge_1.0.0_x64_en-US.msi`
+- NSIS 安装包：`src-tauri/target/release/bundle/nsis/GB05 Forge_1.0.0_x64-setup.exe`
+- 便携版：把 `gb05-forge.exe` 与 `resources/` 目录放在同一文件夹即可直接运行（无需安装）；
+  本机已生成示例 `release/GB05-Forge-1.0.0/`（引擎 DLL、USB 驱动已包含在 `resources/`）。
+- 安装包/便携版运行时都会启动 `--engine-host` 引擎宿主子进程（无窗口），任务管理器中会看到
+  两个 `gb05-forge.exe`，属正常现象。
 
 ### 浏览器预览（模拟引擎）
 
