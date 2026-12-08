@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="tile" x1="6" y1="4" x2="42" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f59e0b" stop-opacity=".18"/>
+      <stop offset=".55" stop-color="#fb923c" stop-opacity=".08"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity=".1"/>
+    </linearGradient>
+    <linearGradient id="brand" x1="10" y1="8" x2="38" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fde68a"/>
+      <stop offset=".42" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#f97316"/>
+    </linearGradient>
+    <radialGradient id="bg" cx="24" cy="24" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0b0f14"/>
+      <stop offset="1" stop-color="#0e131b"/>
+    </radialGradient>
+  </defs>
+  <rect width="48" height="48" rx="12" fill="url(#bg)"/>
+  <rect x="3.5" y="3.5" width="41" height="41" rx="12" fill="url(#tile)" stroke="url(#brand)" stroke-opacity=".55"/>
+  <path d="M24 8.6 34.8 22.7 24 39.4 13.2 22.7z" fill="url(#brand)"/>
+  <path d="M24 8.6 29.8 22.7 24 39.4 18.2 22.7z" fill="#fff" opacity=".2"/>
+  <path d="M13.2 22.7h21.6" stroke="#0b0f14" stroke-opacity=".4"/>
+  <path d="M37.4 8.1c.32 1.86 1.12 2.66 2.98 2.98-1.86.32-2.66 1.12-2.98 2.98-.32-1.86-1.12-2.66-2.98-2.98 1.86-.32 2.66-1.12 2.98-2.98z" fill="#fde68a"/>
+  <circle cx="10.8" cy="37.6" r="1.5" fill="#38bdf8" opacity=".75"/>
+</svg>

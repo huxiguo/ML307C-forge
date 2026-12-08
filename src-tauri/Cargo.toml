@@ -1,9 +1,12 @@
 [package]
 name = "gb05-forge"
-version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+version = "1.0.0"
+description = "GB05 Forge — ASR Aboot 固件烧录工作台（Tauri + Vue）"
+authors = ["GB05 Forge"]
 edition = "2024"
+# Keep in sync with the tauri crate / plugin MSRV so cargo errors out instead of
+# silently falling back to older versions that mismatch @tauri-apps/api.
+rust-version = "1.94"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -20,6 +23,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

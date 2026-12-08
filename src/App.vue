@@ -1,160 +1,177 @@
 <script setup lang="ts">
-import { ref } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import AppIcon from "./components/AppIcon.vue";
+import BrandMark from "./components/BrandMark.vue";
+import FlashStage from "./components/FlashStage.vue";
+import InspectTabs from "./components/InspectTabs.vue";
+import LogConsole from "./components/LogConsole.vue";
+import OptionsCard from "./components/OptionsCard.vue";
+import PackageCard from "./components/PackageCard.vue";
+import StatusBar from "./components/StatusBar.vue";
+import ToastStack from "./components/ToastStack.vue";
+import TopBar from "./components/TopBar.vue";
+import { APP_VERSION } from "./lib/constants";
+import { useForge } from "./lib/useForge";
 
-const greetMsg = ref("");
-const name = ref("");
+const {
+  phase,
+  engine,
+  engineChecked,
+  engineReady,
+  driver,
+  preview,
+  selectedGroups,
+  devices,
+  logs,
+  toasts,
+  errorMessage,
+  elapsedMs,
+  options,
+  dragActive,
+  isMock,
+  isRunning,
+  appBusy,
+  selectedSteps,
+  selectedWeightValue,
+  selectedBytes,
+  progress,
+  dismissToast,
+  handleClearLogs,
+  handleExportLog,
+  handleChoosePackage,
+  handleClearPackage,
+  handleStart,
+  handleStop,
+  handleRestart,
+  handleEnableDevice,
+  handleToggleGroup,
+  handleSaveTrainings,
+  handleInstallDriver,
+  handleRevealDriver,
+  loadEngineStatus,
+  openPackageFromPath,
+} = useForge();
 
-async function greet() {
-  // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-  greetMsg.value = await invoke("greet", { name: name.value });
+/*
+ * 开发构建（vite dev）专用自动化句柄：端到端自检脚本可通过 WebView2 CDP
+ * 驱动真实 Tauri bridge 走完整流程。生产构建中 import.meta.env.DEV 为 false，
+ * 该对象不会存在。
+ */
+if (import.meta.env.DEV) {
+  (window as Window & { __gb05Dev?: unknown }).__gb05Dev = {
+    openPackageFromPath,
+    handleStart,
+    handleStop,
+    handleChoosePackage,
+    handleClearPackage,
+  };
 }
 </script>
 
 <template>
-  <main class="container">
-    <h1>Welcome to Tauri + Vue</h1>
-
-    <div class="row">
-      <a href="https://vite.dev" target="_blank">
-        <img src="/vite.svg" class="logo vite" alt="Vite logo" />
-      </a>
-      <a href="https://tauri.app" target="_blank">
-        <img src="/tauri.svg" class="logo tauri" alt="Tauri logo" />
-      </a>
-      <a href="https://vuejs.org/" target="_blank">
-        <img src="./assets/vue.svg" class="logo vue" alt="Vue logo" />
-      </a>
+  <div class="app" :class="{ 'log-hidden': !options.displayLog, 'is-dragging': dragActive }">
+    <div class="app-bg" aria-hidden="true">
+      <span class="bg-grid" />
+      <span class="bg-glow glow-amber" />
+      <span class="bg-glow glow-cyan" />
+      <span class="bg-ember ember-a" />
+      <span class="bg-ember ember-b" />
     </div>
-    <p>Click on the Tauri, Vite, and Vue logos to learn more.</p>
 
-    <form class="row" @submit.prevent="greet">
-      <input id="greet-input" v-model="name" placeholder="Enter a name..." />
-      <button type="submit">Greet</button>
-    </form>
-    <p>{{ greetMsg }}</p>
-  </main>
+    <TopBar
+      :engine="engine"
+      :driver="driver"
+      :is-mock="isMock"
+      :version="APP_VERSION"
+      @install-driver="handleInstallDriver"
+      @reveal-driver="handleRevealDriver"
+      @refresh-engine="loadEngineStatus(true)"
+    />
+
+    <div v-if="engineChecked && !engineReady" class="engine-banner">
+      <span class="banner-icon"><AppIcon name="alert-triangle" :size="16" /></span>
+      <div class="banner-copy">
+        <b>引擎未加载 · 无法开始烧录</b>
+        <span>{{ engine.error ?? "未找到 aboot.dll，请确认安装目录或设置 GB05_ABOOT_DLL 环境变量。" }}</span>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" @click="loadEngineStatus(true)">
+        <AppIcon name="refresh" :size="14" /> 重新检测
+      </button>
+    </div>
+
+    <main class="workbench">
+      <aside class="sidebar">
+        <PackageCard
+          :preview="preview"
+          :loading="phase === 'loading-package'"
+          :busy="appBusy"
+          :selected-steps="selectedSteps"
+          :selected-weight="selectedWeightValue"
+          @choose="handleChoosePackage"
+          @clear="handleClearPackage"
+        />
+        <OptionsCard v-model="options" :disabled="isRunning" />
+      </aside>
+
+      <section class="main-panel">
+        <FlashStage
+          :preview="preview"
+          :phase="phase"
+          :engine-loaded="engineReady"
+          :devices="devices"
+          :selected-steps="selectedSteps"
+          :selected-weight="selectedWeightValue"
+          :progress="progress"
+          :elapsed-ms="elapsedMs"
+          :auto-enable="options.usbAutoEnable"
+          :production-mode="options.productionMode"
+          :error-message="errorMessage"
+          @choose="handleChoosePackage"
+          @start="handleStart"
+          @stop="handleStop"
+          @restart="handleRestart"
+          @enable-device="handleEnableDevice"
+          @save-trainings="handleSaveTrainings"
+        />
+        <InspectTabs
+          :preview="preview"
+          :production-mode="options.productionMode"
+          :selected-groups="selectedGroups"
+          :selected-steps="selectedSteps"
+          :selected-weight="selectedWeightValue"
+          :selected-image-bytes="selectedBytes"
+          @toggle-group="handleToggleGroup"
+        />
+      </section>
+    </main>
+
+    <div v-if="options.displayLog" class="log-slot">
+      <LogConsole
+        :logs="logs"
+        :phase="phase"
+        @export="handleExportLog"
+        @clear="handleClearLogs"
+      />
+    </div>
+    <div v-else class="log-collapsed">
+      <button type="button" class="btn btn-quiet btn-xs" @click="options.displayLog = true">
+        <AppIcon name="terminal" :size="14" /> 显示日志控制台
+      </button>
+      <span class="log-collapsed-count mono">{{ logs.length }} 行日志已保留</span>
+    </div>
+
+    <StatusBar :engine="engine" :driver="driver" :preview="preview" :is-mock="isMock" />
+
+    <Transition name="overlay">
+      <div v-if="dragActive" class="drop-overlay">
+        <div class="drop-overlay-card">
+          <BrandMark :size="58" />
+          <b>松开以载入固件包</b>
+          <p>ASR Aboot 固件 ZIP · 载入后自动解析烧录清单与分区布局</p>
+          <span class="drop-overlay-ext mono">.ZIP</span>
+        </div>
+      </div>
+    </Transition>
+
+    <ToastStack :toasts="toasts" @dismiss="dismissToast" />
+  </div>
 </template>
-
-<style scoped>
-.logo.vite:hover {
-  filter: drop-shadow(0 0 2em #747bff);
-}
-
-.logo.vue:hover {
-  filter: drop-shadow(0 0 2em #249b73);
-}
-
-</style>
-<style>
-:root {
-  font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 400;
-
-  color: #0f0f0f;
-  background-color: #f6f6f6;
-
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  -webkit-text-size-adjust: 100%;
-}
-
-.container {
-  margin: 0;
-  padding-top: 10vh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  text-align: center;
-}
-
-.logo {
-  height: 6em;
-  padding: 1.5em;
-  will-change: filter;
-  transition: 0.75s;
-}
-
-.logo.tauri:hover {
-  filter: drop-shadow(0 0 2em #24c8db);
-}
-
-.row {
-  display: flex;
-  justify-content: center;
-}
-
-a {
-  font-weight: 500;
-  color: #646cff;
-  text-decoration: inherit;
-}
-
-a:hover {
-  color: #535bf2;
-}
-
-h1 {
-  text-align: center;
-}
-
-input,
-button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  color: #0f0f0f;
-  background-color: #ffffff;
-  transition: border-color 0.25s;
-  box-shadow: 0 2px 2px rgba(0, 0, 0, 0.2);
-}
-
-button {
-  cursor: pointer;
-}
-
-button:hover {
-  border-color: #396cd8;
-}
-button:active {
-  border-color: #396cd8;
-  background-color: #e8e8e8;
-}
-
-input,
-button {
-  outline: none;
-}
-
-#greet-input {
-  margin-right: 5px;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    color: #f6f6f6;
-    background-color: #2f2f2f;
-  }
-
-  a:hover {
-    color: #24c8db;
-  }
-
-  input,
-  button {
-    color: #ffffff;
-    background-color: #0f0f0f98;
-  }
-  button:active {
-    background-color: #0f0f0f69;
-  }
-}
-
-</style>
