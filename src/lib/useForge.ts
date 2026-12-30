@@ -15,6 +15,7 @@ import {
   selectedWeight,
 } from "./commands";
 import { MAX_LOG_LINES, PRODUCTION_HINT } from "./constants";
+import { buildDeviceIdConfig, DEVICE_ID_SERIAL_MAX } from "./device-id";
 import {
   formatBytes,
   formatClock,
@@ -67,6 +68,14 @@ export function useForge() {
     saveLog: false,
     enableOnce: false,
     dumpEnable: false,
+    deviceIdPrefix: `${String(new Date().getFullYear() % 100).padStart(2, "0")}0001`,
+    deviceIdSegments: [
+      {
+        port: "",
+        start: "000000",
+        end: String(DEVICE_ID_SERIAL_MAX),
+      },
+    ],
   });
 
   const isMock = bridge.isMockMode;
@@ -372,6 +381,10 @@ export function useForge() {
   }
 
   function buildStartOptions(): StartOptions {
+    const deviceId = buildDeviceIdConfig(
+      options.value.deviceIdPrefix,
+      options.value.deviceIdSegments,
+    ).config;
     const base: StartOptions = {
       baudRate: options.value.baudRate,
       usbOnly: options.value.usbOnly,
@@ -382,6 +395,7 @@ export function useForge() {
       reboot: options.value.completion === "reboot",
       autoBoot: options.value.completion === "boot",
       dumpEnable: options.value.dumpEnable,
+      deviceId,
     };
     if (!options.value.productionMode && preview.value) {
       base.disabledGroups = buildDisabledGroups(preview.value.commands, selectedGroups.value);
@@ -393,6 +407,14 @@ export function useForge() {
     if (isRunning.value || appBusy.value) return;
     if (!preview.value) {
       pushToast("info", "请先选择固件包");
+      return;
+    }
+    const idCheck = buildDeviceIdConfig(
+      options.value.deviceIdPrefix,
+      options.value.deviceIdSegments,
+    );
+    if (!idCheck.config) {
+      pushToast("error", "设备编号配置不正确", idCheck.error);
       return;
     }
     if (!engine.value.loaded) {

@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::events::{self, DeviceView};
+use crate::identity::{DeviceIdConfig, IdentityAllocator};
 use crate::package::{self, PackageOptions, PackagePreview};
 use crate::serial::{self, PortInfo, SerialTransport, TransportIo};
 use crate::session::{self, SessionParams};
@@ -113,6 +114,9 @@ pub struct StartOptions {
     pub enable_once: bool,
     #[serde(default)]
     pub disabled_groups: Vec<String>,
+    /// 生产编号配置。缺省仅用于旧测试/无编号场景；正常界面每次都会传入。
+    #[serde(default)]
+    pub device_id: Option<DeviceIdConfig>,
 }
 
 fn default_baud_rate() -> u32 {
@@ -131,6 +135,7 @@ impl Default for StartOptions {
             production_mode: false,
             enable_once: false,
             disabled_groups: Vec::new(),
+            device_id: None,
         }
     }
 }
@@ -159,6 +164,8 @@ struct EngineInner {
     package_path: Option<String>,
     preview: Option<PackagePreview>,
     options: Option<StartOptions>,
+    identity: Option<Arc<IdentityAllocator>>,
+    identity_config: Option<DeviceIdConfig>,
     running: bool,
     generation: u64,
     next_order: u32,
@@ -182,6 +189,8 @@ impl EngineInner {
             package_path: None,
             preview: None,
             options: None,
+            identity: None,
+            identity_config: None,
             running: false,
             generation: 0,
             next_order: 1,
@@ -473,6 +482,45 @@ pub fn start_download(options: StartOptions) -> Result<(), String> {
         }
     };
 
+    // 编号计数属于“软件这次运行”，不属于单次烧录任务：配置不变时跨多次
+    // 点击开始继续递增；操作员修改号段配置时重新从新号段起点开始。
+    let identity = if let Some(config) = options.device_id.clone() {
+        let current = {
+            let inner = lock_state();
+            if inner.identity_config.as_ref() == Some(&config) {
+                inner.identity.clone()
+            } else {
+                None
+            }
+        };
+        Some(match current {
+            Some(existing) => existing,
+            None => Arc::new(IdentityAllocator::new(config.clone())?),
+        })
+    } else {
+        None
+    };
+    if identity.is_some() {
+        let Some(devcfg) = preview
+            .partitions
+            .iter()
+            .find(|partition| partition.name == crate::identity::PARTITION_NAME)
+        else {
+            return Err(
+                "固件包分区表没有 devcfg，无法写入设备编号；请使用新版固件包".to_string(),
+            );
+        };
+        if devcfg.r#type != "raw"
+            || devcfg.size as usize != crate::identity::PARTITION_SIZE
+            || devcfg.vstart != 0x8035_6000
+        {
+            return Err(format!(
+                "固件包的 devcfg 分区不匹配：需要 raw / 4096 字节 / 0x80356000，实际 {}/{}/0x{:08X}",
+                devcfg.r#type, devcfg.size, devcfg.vstart
+            ));
+        }
+    }
+
     let generation = {
         let mut inner = lock_state();
         if inner.running {
@@ -487,6 +535,8 @@ pub fn start_download(options: StartOptions) -> Result<(), String> {
         inner.at_fallback_pending_until = None;
         inner.preview = Some(preview);
         inner.options = Some(options.clone());
+        inner.identity = identity.clone();
+        inner.identity_config = options.device_id.clone();
         inner.watcher_stop = None;
         inner.watcher_handle = None;
         inner.generation
@@ -694,7 +744,17 @@ pub fn shutdown() {
 
 fn enable_internal(path: &str, _auto: bool, generation: u64) -> Result<(), String> {
     // Phase 1: validate, assign an order and mark the device CONNECTING.
-    let (view_arc, location, is_at, options, package_path, preview, session_stop, snapshot) = {
+    let (
+        view_arc,
+        location,
+        is_at,
+        options,
+        package_path,
+        preview,
+        identity,
+        session_stop,
+        snapshot,
+    ) = {
         let mut inner = lock_state();
         if !inner.running || inner.generation != generation {
             return Err("烧录已停止".to_string());
@@ -753,6 +813,7 @@ fn enable_internal(path: &str, _auto: bool, generation: u64) -> Result<(), Strin
             view.clone()
         };
         let package_path = inner.package_path.clone().unwrap_or_default();
+        let identity = inner.identity.clone();
         let preview = match inner.preview.clone() {
             Some(preview) => preview,
             None => {
@@ -774,6 +835,7 @@ fn enable_internal(path: &str, _auto: bool, generation: u64) -> Result<(), Strin
             options,
             package_path,
             preview,
+            identity,
             stop,
             snapshot,
         )
@@ -797,6 +859,7 @@ fn enable_internal(path: &str, _auto: bool, generation: u64) -> Result<(), Strin
             package_path,
             preview,
             options,
+            identity,
             device: view_arc.clone(),
             stop: stop_thread,
             transport_opener: None,

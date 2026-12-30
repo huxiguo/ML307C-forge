@@ -76,6 +76,26 @@ export interface Device {
   progress: number;
 }
 
+/** 传给后端的一个串口号段（闭区间，数字形式）。 */
+export interface DeviceIdSegment {
+  port: string;
+  start: number;
+  end: number;
+}
+
+/** 生产设备编号配置：YYBBBB + 每口独立的 SSSSSS 号段。 */
+export interface DeviceIdConfig {
+  prefix: string;
+  segments: DeviceIdSegment[];
+}
+
+/** 界面输入保留前导零，开始烧录时再转换并校验。 */
+export interface DeviceIdUiSegment {
+  port: string;
+  start: string;
+  end: string;
+}
+
 /** aboot_download_start 的参数（生产模式不传 disabledGroups）。 */
 export interface StartOptions {
   baudRate: number;
@@ -88,6 +108,7 @@ export interface StartOptions {
   autoBoot: boolean;
   dumpEnable: boolean;
   disabledGroups?: string[];
+  deviceId?: DeviceIdConfig;
 }
 
 /** 应用状态机。 */
@@ -165,6 +186,8 @@ export interface UiOptions {
   saveLog: boolean;
   enableOnce: boolean;
   dumpEnable: boolean;
+  deviceIdPrefix: string;
+  deviceIdSegments: DeviceIdUiSegment[];
 }
 
 export type ToastKind = "success" | "error" | "info";

@@ -16,6 +16,7 @@ use tauri::{Emitter, Manager, RunEvent};
 
 pub mod events;
 pub mod fastboot;
+pub mod identity;
 pub mod package;
 pub mod ptable;
 pub mod session;

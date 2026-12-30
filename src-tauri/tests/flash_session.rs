@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use gb05_forge_lib::engine::StartOptions;
 use gb05_forge_lib::events::{self, DeviceView};
+use gb05_forge_lib::identity::{DeviceIdConfig, IdSegment, IdentityAllocator};
 use gb05_forge_lib::package;
 use gb05_forge_lib::serial::memory_pair;
 use gb05_forge_lib::session::{run_session, SessionParams};
@@ -159,6 +160,7 @@ fn handle_command(state: &mut DeviceState, command: &str) -> Vec<Frame> {
         "getvar:partition-type:cp" => ok("OKAYraw"),
         "getvar:partition-type:nvm" => ok("OKAYraw"),
         "getvar:partition-type:fota_param" => ok("OKAYraw"),
+        "getvar:partition-type:devcfg" => ok("OKAYraw"),
         "verify" => ok("OKAY"),
         "call" => ok("OKAY"),
         "partition" => ok("OKAY"),
@@ -279,6 +281,17 @@ fn full_session_against_simulated_device() {
         ..StartOptions::default()
     };
     let session_device = device_view.clone();
+    let identity = Arc::new(
+        IdentityAllocator::new(DeviceIdConfig {
+            prefix: "261203".to_string(),
+            segments: vec![IdSegment {
+                port: "COM_TEST".to_string(),
+                start: 10,
+                end: 20,
+            }],
+        })
+        .unwrap(),
+    );
     let params = SessionParams {
         path: "COM_TEST".to_string(),
         baud_rate: 115_200,
@@ -286,6 +299,7 @@ fn full_session_against_simulated_device() {
         package_path: tmp.path.to_string_lossy().to_string(),
         preview,
         options,
+        identity: Some(identity),
         device: session_device,
         stop,
         transport_opener: Some(opener),
@@ -331,6 +345,11 @@ fn full_session_against_simulated_device() {
     assert!(logs.contains("Sending sparse 'cp' 1/"), "{logs}");
     assert!(logs.contains("Erasing 'nvm'..."), "{logs}");
     assert!(logs.contains("processing command [erase fota_param]"), "{logs}");
+    assert!(logs.contains("设备编号 261203000010"), "{logs}");
+    assert!(
+        logs.contains("processing command [flash devcfg __gb05_devcfg.bin]"),
+        "{logs}"
+    );
     assert!(logs.contains("waiting for all operations to complete"), "{logs}");
     assert!(logs.contains("Rebooting..."), "{logs}");
     assert!(logs.contains("all finished. total time:"), "{logs}");
@@ -371,6 +390,7 @@ fn full_session_against_simulated_device() {
     assert!(!state.erase_seen.contains(&"cp".to_string()));
     let bootloader_chunks = *state.flash_counts.get("bootloader").expect("flash bootloader");
     let cp_chunks = *state.flash_counts.get("cp").expect("flash cp");
+    assert_eq!(state.flash_counts.get("devcfg"), Some(&1));
     assert!(bootloader_chunks >= 2, "bootloader should be split: {bootloader_chunks}");
     assert!(cp_chunks >= 2, "cp should be split into several chunks: {cp_chunks}");
 
@@ -383,7 +403,7 @@ fn full_session_against_simulated_device() {
         total_downloads += 1;
     }
     // call + partition + bootloader chunks + cp chunks
-    assert_eq!(total_downloads, 1 + 1 + bootloader_chunks + cp_chunks);
+    assert_eq!(total_downloads, 1 + 1 + bootloader_chunks + cp_chunks + 1);
 
     // The call image (2036 B) and partition.bin (2188 B) are sent raw.
     let raw_sizes: Vec<usize> = state

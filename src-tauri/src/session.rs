@@ -5,7 +5,7 @@
 //! (reverse-engineered and documented in `docs/protocol.md`). Everything here
 //! is native Rust; no vendor DLL is involved.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::engine::StartOptions;
 use crate::events::{self, DeviceView};
 use crate::fastboot::{FastbootClient, LogSink, ProgressSink};
+use crate::identity::{self, IdentityAllocator};
 use crate::package;
 use crate::package::PackagePreview;
 use crate::serial::SerialTransport;
@@ -162,6 +163,38 @@ pub fn build_plan(commands: &[Value], options: &StartOptions) -> Plan {
     }
 }
 
+pub const RUNTIME_IDENTITY_IMAGE: &str = "__gb05_devcfg.bin";
+
+/// 把本次会话生成的编号镜像作为最后一个写入步骤，排在固件之后、重启之前。
+///
+/// 该命令由工具强制加入，不依赖固件 ZIP 的组选择；权重为 0，因此不改变
+/// 固件包原有进度总量。
+pub fn with_identity_command(mut plan: Plan) -> Plan {
+    plan.commands.retain(|command| {
+        !(matches!(field_str(command, "command").as_str(), "flash" | "erase")
+            && field_str(command, "partition") == identity::PARTITION_NAME)
+    });
+    let mut position = plan.commands.len();
+    while position > 0 {
+        let kind = field_str(&plan.commands[position - 1], "command");
+        if !matches!(kind.as_str(), "reboot" | "go") {
+            break;
+        }
+        position -= 1;
+    }
+    plan.commands.insert(
+        position,
+        json!({
+            "command": "flash",
+            "group": "0",
+            "partition": identity::PARTITION_NAME,
+            "image": RUNTIME_IDENTITY_IMAGE,
+            "weight": 0
+        }),
+    );
+    plan
+}
+
 /// Match a `require` / `reject` value against the device's reported value.
 ///
 /// The value is a `|`-separated list of alternatives; an alternative ending
@@ -257,6 +290,8 @@ pub struct ExecCtx {
     pub progress: Arc<dyn Fn(u64) + Send + Sync>,
     /// Stop flag.
     pub stop: Arc<AtomicBool>,
+    /// 烧录工具在运行期生成、并不存在于固件 ZIP 的镜像。
+    pub runtime_images: HashMap<String, Vec<u8>>,
 }
 
 impl ExecCtx {
@@ -437,7 +472,10 @@ pub fn execute_plan(
                 ctx.log(format!("processing command [flash {partition} {image}]"));
                 let max = client.get_max_download_size()?;
                 ctx.log(format!("target reported max download size of {max} bytes"));
-                let data = package::read_image_from_command(&ctx.package_path, command)?;
+                let data = match ctx.runtime_images.get(&image) {
+                    Some(data) => data.clone(),
+                    None => package::read_image_from_command(&ctx.package_path, command)?,
+                };
                 log_extracting(ctx, &image, data.len());
 
                 if max > u32::MAX as u64 {
@@ -594,6 +632,8 @@ pub struct SessionParams {
     pub preview: PackagePreview,
     /// Start options (filtering, AT fallback, completion actions, ...).
     pub options: StartOptions,
+    /// 进程内编号分配器；每次新的握手尝试调用一次。
+    pub identity: Option<Arc<IdentityAllocator>>,
     /// Shared device view (updated and emitted as the session progresses).
     pub device: Arc<Mutex<DeviceView>>,
     /// Stop flag (engine stop, unplug, or user action).
@@ -652,6 +692,7 @@ pub fn run_session(params: SessionParams) {
         package_path,
         preview,
         options,
+        identity,
         device,
         stop,
         transport_opener,
@@ -693,10 +734,34 @@ pub fn run_session(params: SessionParams) {
     let handshake_timeout = Duration::from_secs(7);
     let mut first_attempt = true;
     let mut attempt: u32 = 0;
-    let link = loop {
+    let (link, current_number) = loop {
         if stop.load(Ordering::SeqCst) {
             return;
         }
+        let current_number = match &identity {
+            Some(allocator) => match allocator.allocate(&path, &location_info) {
+                Ok(allocation) => {
+                    let next = allocation
+                        .next
+                        .map(|value| format!("{:06}", value))
+                        .unwrap_or_else(|| "号段已到终点".to_string());
+                    log(format!(
+                        "设备编号 {}（烧录口 {}，下次 {}）",
+                        allocation.number, allocation.port, next
+                    ));
+                    Some(allocation.number)
+                }
+                Err(err) => {
+                    log(format!("FAILED{err}"));
+                    update_device(&device, |view| {
+                        view.status = "FAILED".to_string();
+                        view.enabled = true;
+                    });
+                    return;
+                }
+            },
+            None => None,
+        };
         let transport_result: Result<Box<dyn crate::serial::TransportIo>, String> =
             match &transport_opener {
                 Some(opener) => opener(&path, baud_rate),
@@ -750,7 +815,12 @@ pub fn run_session(params: SessionParams) {
             }
         };
         match connection.wait_ready_interruptible(handshake_timeout, &stop) {
-            Ok(_info) => break SmuxLink::from_connection(connection, stop.clone()),
+            Ok(_info) => {
+                break (
+                    SmuxLink::from_connection(connection, stop.clone()),
+                    current_number,
+                )
+            }
             Err(err) => {
                 connection.disconnect();
                 if stop.load(Ordering::SeqCst) || err == "stopped" {
@@ -774,7 +844,23 @@ pub fn run_session(params: SessionParams) {
         "device <{path}> is ready to be enabled manually"
     ));
 
-    let plan = build_plan(&preview.commands, &options);
+    let mut plan = build_plan(&preview.commands, &options);
+    let mut runtime_images = HashMap::new();
+    if let Some(number) = current_number {
+        let image = match identity::make_record_image(&number) {
+            Ok(image) => image,
+            Err(err) => {
+                log(format!("FAILED生成设备编号记录失败：{err}"));
+                update_device(&device, |view| {
+                    view.status = "FAILED".to_string();
+                    view.enabled = true;
+                });
+                return;
+            }
+        };
+        runtime_images.insert(RUNTIME_IDENTITY_IMAGE.to_string(), image);
+        plan = with_identity_command(plan);
+    }
     let total_weight = plan.total_weight;
 
     update_device(&device, |view| {
@@ -815,6 +901,7 @@ pub fn run_session(params: SessionParams) {
         log: log.clone(),
         progress: progress.clone(),
         stop: stop.clone(),
+        runtime_images,
     };
 
     match execute_plan(&mut client, &plan, &ctx) {
@@ -955,6 +1042,32 @@ mod tests {
             .unwrap();
         assert_eq!(progress["value"], json!(200));
         assert_eq!(plan.total_weight, 200);
+    }
+
+    #[test]
+    fn identity_flash_is_forced_after_firmware_and_before_reboot() {
+        let commands = vec![
+            command(r#"{"command":"flash","group":"1","partition":"bootloader","image":"a.bin","weight":10}"#),
+            command(r#"{"command":"flash","group":"2","partition":"user_app","image":"b.bin","weight":20}"#),
+        ];
+        let options = StartOptions {
+            reboot: true,
+            ..StartOptions::default()
+        };
+        let before = build_plan(&commands, &options);
+        let original_weight = before.total_weight;
+        let plan = with_identity_command(before);
+        let kinds: Vec<(String, String)> = plan
+            .commands
+            .iter()
+            .map(|item| (field_str(item, "command"), field_str(item, "partition")))
+            .collect();
+        assert_eq!(plan.total_weight, original_weight);
+        assert_eq!(plan.commands.len(), 4);
+        assert_eq!(field_str(&plan.commands[2], "partition"), "devcfg");
+        assert_eq!(field_str(&plan.commands[2], "image"), RUNTIME_IDENTITY_IMAGE);
+        assert_eq!(field_str(&plan.commands[3], "command"), "reboot");
+        assert!(kinds.iter().any(|(kind, _)| kind == "flash"));
     }
 
     #[test]
