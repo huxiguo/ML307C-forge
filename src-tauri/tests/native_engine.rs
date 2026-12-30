@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use gb05_forge_lib::engine::{self, StartOptions};
 use gb05_forge_lib::events;
-use gb05_forge_lib::serial;
 use serde_json::{Value, json};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -174,12 +173,18 @@ fn native_engine_lifecycle_without_hardware() {
         assert!(logs.contains("getting serial devices list..."), "{logs}");
     }
 
-    // If this machine has serial ports, the watcher should report them as
-    // DEVICE_NEW events with the frontend's expected fields.
-    let port_count = serial::list_ports().len();
-    if port_count > 0 {
-        let device_new = wait_for_event(&collected, 5, Duration::from_secs(3))
-            .expect("watcher did not emit DEVICE_NEW for an existing serial port");
+    // Arbitrary COM ports are candidates, not devices. Give the watcher enough
+    // time to reject non-ASR ports (or admit a real BootROM if one is present).
+    std::thread::sleep(Duration::from_millis(1500));
+    let discovered: Vec<Value> = collected
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event_type(event) == Some(5))
+        .cloned()
+        .collect();
+    let has_device = !discovered.is_empty();
+    for device_new in &discovered {
         assert!(device_new.get("path").and_then(Value::as_str).is_some());
         assert!(device_new.get("locationInfo").and_then(Value::as_str).is_some());
         assert_eq!(device_new.get("order").and_then(Value::as_u64), Some(0));
@@ -202,7 +207,7 @@ fn native_engine_lifecycle_without_hardware() {
     // ---- stop_download --------------------------------------------------
     engine::stop_download().expect("stop download");
     assert!(wait_for_event(&collected, 3, Duration::from_secs(1)).is_some());
-    if port_count > 0 {
+    if has_device {
         // The discovered device gets an OFFLINE change event.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {

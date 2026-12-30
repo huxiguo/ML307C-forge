@@ -28,7 +28,7 @@ const statusMeta = computed<StatusMeta>(() => {
     case "RUNNING":
       return { label: "烧录中", tone: "running" };
     case "SUCCEEDED":
-      return { label: "SUCCEEDED", tone: "success" };
+      return { label: "已完成", tone: "success" };
     case "OFFLINE":
       return { label: "已离线", tone: "muted" };
     default:
@@ -66,25 +66,29 @@ const levelClass = computed(() => `level-${statusMeta.value.tone}`);
           <AppIcon name="check" :size="12" />
         </span>
       </div>
-      <div class="device-bar">
-        <div class="device-bar-fill" :style="{ width: `${percent}%` }" />
+      <div class="device-progress-row">
+        <div class="device-bar">
+          <div class="device-bar-fill" :style="{ width: `${percent}%` }" />
+        </div>
+        <span class="device-percent mono">{{ formatPercent(percent, 1) }}</span>
       </div>
       <div class="device-meta">
-        <span class="device-percent mono">{{ formatPercent(percent, 1) }}</span>
-        <span class="device-weight mono">{{ formatWeight(device.progress) }} / {{ formatWeight(totalWeight) }}</span>
         <span class="device-location" :title="device.id">{{ device.id || "USB 下载口" }}</span>
+        <span class="device-weight mono">{{ formatWeight(device.progress) }} / {{ formatWeight(totalWeight) }}</span>
       </div>
     </div>
-    <button
-      v-if="showEnable"
-      type="button"
-      class="btn btn-primary btn-xs"
-      @click="$emit('enable', device.path)"
-    >
-      <AppIcon name="power" :size="12" /> 启用
-    </button>
-    <span v-else-if="running" class="device-live">
-      <i class="live-dot" /> LIVE
-    </span>
+    <div class="device-action">
+      <button
+        v-if="showEnable"
+        type="button"
+        class="btn btn-primary btn-xs"
+        @click="$emit('enable', device.path)"
+      >
+        <AppIcon name="power" :size="12" /> 启用
+      </button>
+      <span v-else-if="running" class="device-live">
+        <i class="live-dot" /> LIVE
+      </span>
+    </div>
   </article>
 </template>

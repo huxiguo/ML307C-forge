@@ -5,13 +5,13 @@
 //! Run with:
 //! `cargo test --manifest-path src-tauri/Cargo.toml --test smux_codec`
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use gb05_forge_lib::fastboot::{FastbootClient, Link, LinkEvent, LogSink};
-use gb05_forge_lib::serial::{self, memory_pair, MemoryPort, TransportIo};
+use gb05_forge_lib::serial::{self, memory_pair, MemoryPort, TransportError, TransportIo};
 use gb05_forge_lib::smux::{
     encode_frame, encode_frame_into, encode_preamble_token, Frame, FrameDecoder, FrameType,
     Handshake, HandshakeAction, HandshakeConfig, HandshakeFailure, HandshakeStage,
@@ -40,6 +40,37 @@ fn mock_device(port: MemoryPort) -> MockSmuxDevice {
             .with_device_mtu(1024)
             .with_banner_interval(Duration::from_millis(3)),
     )
+}
+
+#[derive(Clone)]
+struct CountingIo {
+    inner: MemoryPort,
+    writes: Arc<AtomicUsize>,
+    flushes: Arc<AtomicUsize>,
+}
+
+impl TransportIo for CountingIo {
+    fn read(&self, buf: &mut [u8], timeout: Duration) -> Result<usize, TransportError> {
+        self.inner.read(buf, timeout)
+    }
+
+    fn write_all(&self, data: &[u8]) -> Result<(), TransportError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.write_all(data)
+    }
+
+    fn flush(&self) -> Result<(), TransportError> {
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        self.inner.flush()
+    }
+
+    fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+
+    fn clone_box(&self) -> Box<dyn TransportIo> {
+        Box::new(self.clone())
+    }
 }
 
 /// Read from `port` into `acc` until `predicate(acc)` is true or `timeout`.
@@ -604,6 +635,45 @@ fn mock_device_handshake_commands_and_mtu_chunking() {
         18 + 4 * 1028 + 908
     );
 
+    conn.disconnect();
+}
+
+#[test]
+fn deferred_data_sends_share_one_final_transport_flush() {
+    let (client_port, device_port) = memory_pair();
+    let device = mock_device(device_port);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let io = CountingIo {
+        inner: client_port,
+        writes: writes.clone(),
+        flushes: flushes.clone(),
+    };
+    let conn = SmuxConnection::connect(Box::new(io), fast_config()).unwrap();
+
+    // The handshake has already flushed its preamble and HELLO frames.
+    let flushes_before = flushes.load(Ordering::SeqCst);
+    let writes_before = writes.load(Ordering::SeqCst);
+    let data = data_pattern(12_500);
+
+    conn.send_data_deferred(&data[..3000]).unwrap();
+    conn.send_data_deferred(&data[3000..]).unwrap();
+
+    // Multiple deferred calls may issue ordinary driver writes, but none of
+    // them waits for the physical wire to drain.
+    assert_eq!(flushes.load(Ordering::SeqCst), flushes_before);
+    assert!(writes.load(Ordering::SeqCst) > writes_before);
+
+    let mut received = Vec::new();
+    while received.len() < data.len() {
+        let frame = device.recv_frame(Duration::from_secs(2)).expect("data frame");
+        assert_eq!(frame.frame_type, FrameType::AbootData);
+        received.extend_from_slice(&frame.payload);
+    }
+    assert_eq!(received, data);
+
+    conn.flush_transport().unwrap();
+    assert_eq!(flushes.load(Ordering::SeqCst), flushes_before + 1);
     conn.disconnect();
 }
 

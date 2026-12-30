@@ -24,8 +24,9 @@
 use std::path::PathBuf;
 
 use gb05_forge_lib::sparse::{
-    BLOCK_SIZE, CHUNK_DONT_CARE, CHUNK_FILL, CHUNK_RAW, ERR_TOO_SMALL, MAX_RESPARSE_LEN,
-    MIN_MAX_DOWNLOAD_SIZE, SPARSE_MAGIC, build_sparse_chunks, build_sparse_chunks_from_path,
+    BLOCK_SIZE, CHUNK_CRC32, CHUNK_DONT_CARE, CHUNK_FILL, CHUNK_HEADER_SIZE, CHUNK_RAW,
+    CRC_CHUNK_SIZE, ERR_TOO_SMALL, FILL_CHUNK_SIZE, MAX_RESPARSE_LEN, MIN_MAX_DOWNLOAD_SIZE,
+    SPARSE_HEADER_SIZE, SPARSE_MAGIC, build_sparse_chunks, build_sparse_chunks_from_path,
     build_sparse_file,
 };
 
@@ -196,8 +197,8 @@ fn le_u32(bytes: &[u8], offset: usize) -> u32 {
 /// `total_sz` 与载荷长度/`chunk_sz > 0`/块数合计 == `total_blks`/无尾部多余字节。
 fn parse_sparse(bytes: &[u8]) -> ParsedSparse {
     assert!(
-        bytes.len() >= 28,
-        "sparse 文件至少 28 字节，实际 {}",
+        bytes.len() >= SPARSE_HEADER_SIZE + CRC_CHUNK_SIZE,
+        "厂商 sparse 文件至少 52 字节，实际 {}",
         bytes.len()
     );
     let header = SparseHeader {
@@ -214,20 +215,23 @@ fn parse_sparse(bytes: &[u8]) -> ParsedSparse {
     assert_eq!(header.magic, SPARSE_MAGIC, "sparse 魔数");
     assert_eq!(header.major_version, 1, "major_version");
     assert_eq!(header.minor_version, 0, "minor_version");
-    assert_eq!(header.file_hdr_sz, 28, "file_hdr_sz");
-    assert_eq!(header.chunk_hdr_sz, 12, "chunk_hdr_sz");
+    assert_eq!(header.file_hdr_sz, SPARSE_HEADER_SIZE as u16, "file_hdr_sz");
+    assert_eq!(header.chunk_hdr_sz, CHUNK_HEADER_SIZE as u16, "chunk_hdr_sz");
     assert_eq!(header.blk_sz as usize, BLOCK_SIZE, "blk_sz");
     assert_eq!(
         header.image_checksum, 0,
-        "image_checksum 应为 0（crc=false）"
+        "image_checksum 应为 0（CRC32 在尾块中）"
     );
+    assert_eq!(&bytes[28..32], &[0u8; 4], "文件头 4 字节填充");
 
-    let mut offset = 28usize;
+    let mut offset = SPARSE_HEADER_SIZE;
     let mut start_block = 0u32;
     let mut chunks: Vec<ParsedChunk> = Vec::new();
+    let mut crc = crc32fast::Hasher::new();
+    let mut saw_crc = false;
     for index in 0..header.total_chunks {
         assert!(
-            offset + 12 <= bytes.len(),
+            offset + CHUNK_HEADER_SIZE <= bytes.len(),
             "chunk {index} 头被截断：offset={offset}, len={}",
             bytes.len()
         );
@@ -236,12 +240,28 @@ fn parse_sparse(bytes: &[u8]) -> ParsedSparse {
         let chunk_sz = le_u32(bytes, offset + 4);
         let total_sz = le_u32(bytes, offset + 8);
         assert_eq!(reserved, 0, "chunk {index} reserved1");
-        assert!(total_sz >= 12, "chunk {index} total_sz 过小：{total_sz}");
+        assert_eq!(&bytes[offset + 12..offset + 16], &[0u8; 4], "chunk {index} 填充");
+        assert!(!saw_crc, "chunk {index} 位于 CRC32 尾块之后");
+        if chunk_type == CHUNK_CRC32 {
+            assert_eq!(chunk_sz, 0, "CRC chunk_sz");
+            assert_eq!(total_sz as usize, CRC_CHUNK_SIZE, "CRC total_sz");
+            let body_end = offset + total_sz as usize;
+            assert!(body_end <= bytes.len(), "CRC chunk 被截断");
+            assert_eq!(le_u32(bytes, offset + 16), crc.clone().finalize(), "CRC32 值");
+            assert_eq!(body_end, bytes.len(), "CRC32 必须位于文件末尾");
+            saw_crc = true;
+            offset = body_end;
+            continue;
+        }
+        assert!(
+            total_sz >= CHUNK_HEADER_SIZE as u32,
+            "chunk {index} total_sz 过小：{total_sz}"
+        );
         assert!(
             chunk_sz > 0,
             "chunk {index} chunk_sz 为 0（不应出现空 chunk）"
         );
-        let body_start = offset + 12;
+        let body_start = offset + CHUNK_HEADER_SIZE;
         let body_end = offset + total_sz as usize;
         assert!(
             body_end <= bytes.len(),
@@ -251,6 +271,7 @@ fn parse_sparse(bytes: &[u8]) -> ParsedSparse {
         let body = &bytes[body_start..body_end];
         let kind = match chunk_type {
             CHUNK_RAW => {
+                assert_eq!(total_sz as usize, CHUNK_HEADER_SIZE + body.len());
                 assert_eq!(
                     body.len(),
                     chunk_sz as usize * BLOCK_SIZE,
@@ -261,17 +282,27 @@ fn parse_sparse(bytes: &[u8]) -> ParsedSparse {
                 }
             }
             CHUNK_FILL => {
-                assert_eq!(body.len(), 4, "chunk {index} FILL 载荷应为 4 字节");
+                assert_eq!(total_sz as usize, FILL_CHUNK_SIZE);
+                assert_eq!(body.len(), 8, "chunk {index} FILL 体应为 8 字节");
+                assert_eq!(&body[4..8], &[0u8; 4], "FILL 尾填充");
+                let value = le_u32(body, 0);
+                for _ in 0..chunk_sz as usize * (BLOCK_SIZE / 4) {
+                    crc.update(&value.to_le_bytes());
+                }
                 ChunkKind::Fill {
-                    value: le_u32(body, 0),
+                    value,
                 }
             }
             CHUNK_DONT_CARE => {
                 assert!(body.is_empty(), "chunk {index} DONT_CARE 不应有载荷");
+                assert_eq!(total_sz as usize, CHUNK_HEADER_SIZE);
                 ChunkKind::DontCare
             }
-            other => panic!("chunk {index} 出现非预期类型 0x{other:04X}（不写 CRC chunk）"),
+            other => panic!("chunk {index} 出现非预期类型 0x{other:04X}"),
         };
+        if let ChunkKind::Raw { payload } = &kind {
+            crc.update(payload);
+        }
         chunks.push(ParsedChunk {
             kind,
             start_block,
@@ -282,6 +313,7 @@ fn parse_sparse(bytes: &[u8]) -> ParsedSparse {
             .expect("chunk 块数累加溢出 u32");
         offset = body_end;
     }
+    assert!(saw_crc, "缺少厂商 CRC32 尾块");
     assert_eq!(offset, bytes.len(), "total_chunks 之后仍有尾部字节");
     assert_eq!(
         start_block, header.total_blks,
@@ -359,7 +391,7 @@ fn verify_chunks(image: &[u8], chunks: &[Vec<u8>], max_download_size: u32) -> Ve
         );
         assert_eq!(
             parsed.header.total_chunks as usize,
-            parsed.chunks.len(),
+            parsed.chunks.len() + 1,
             "chunk {}/{} header.total_chunks 应与实际 chunk 头数量一致",
             chunk_index + 1,
             chunks.len()
@@ -527,49 +559,65 @@ fn exact_layout_fill_raw_fill_three_blocks() {
     assert_eq!(chunks.len(), 1);
     let chunk = &chunks[0];
 
-    // 逐字节构造期望布局（28 字节文件头 + FILL + RAW + FILL）。
+    // 逐字节构造期望布局（厂商 32 字节文件头 + FILL + RAW + FILL + CRC32）。
     let mut expected = Vec::new();
-    // sparse_header_t（全小端）
+    // 厂商 sparse_header_t（全小端）
     expected.extend_from_slice(&0xED26_FF3Au32.to_le_bytes()); // magic
     expected.extend_from_slice(&1u16.to_le_bytes()); // major_version
     expected.extend_from_slice(&0u16.to_le_bytes()); // minor_version
-    expected.extend_from_slice(&28u16.to_le_bytes()); // file_hdr_sz
-    expected.extend_from_slice(&12u16.to_le_bytes()); // chunk_hdr_sz
+    expected.extend_from_slice(&32u16.to_le_bytes()); // file_hdr_sz
+    expected.extend_from_slice(&16u16.to_le_bytes()); // chunk_hdr_sz
     expected.extend_from_slice(&4096u32.to_le_bytes()); // blk_sz
     expected.extend_from_slice(&3u32.to_le_bytes()); // total_blks
-    expected.extend_from_slice(&3u32.to_le_bytes()); // total_chunks
+    expected.extend_from_slice(&4u32.to_le_bytes()); // total_chunks（含 CRC）
     expected.extend_from_slice(&0u32.to_le_bytes()); // image_checksum
-    assert_eq!(expected.len(), 28);
-    // FILL 0x00000000 × 1 块
+    expected.extend_from_slice(&0u32.to_le_bytes()); // file header padding
+    assert_eq!(expected.len(), 32);
+    // FILL 0x00000000 × 1 块（16 字节头 + fill 值 + 4 字节尾填充）
     expected.extend_from_slice(&0xCAC2u16.to_le_bytes());
     expected.extend_from_slice(&0u16.to_le_bytes());
     expected.extend_from_slice(&1u32.to_le_bytes());
-    expected.extend_from_slice(&16u32.to_le_bytes());
+    expected.extend_from_slice(&24u32.to_le_bytes());
+    expected.extend_from_slice(&0u32.to_le_bytes()); // header padding
     expected.extend_from_slice(&0u32.to_le_bytes());
-    // RAW × 1 块（总长 12 + 4096）
+    expected.extend_from_slice(&0u32.to_le_bytes());
+    // RAW × 1 块（总长 16 + 4096）
     expected.extend_from_slice(&0xCAC1u16.to_le_bytes());
     expected.extend_from_slice(&0u16.to_le_bytes());
     expected.extend_from_slice(&1u32.to_le_bytes());
-    expected.extend_from_slice(&(12u32 + 4096).to_le_bytes());
+    expected.extend_from_slice(&(16u32 + 4096).to_le_bytes());
+    expected.extend_from_slice(&0u32.to_le_bytes()); // header padding
     expected.extend_from_slice(&raw);
     // FILL 0xFFFFFFFF × 1 块
     expected.extend_from_slice(&0xCAC2u16.to_le_bytes());
     expected.extend_from_slice(&0u16.to_le_bytes());
     expected.extend_from_slice(&1u32.to_le_bytes());
-    expected.extend_from_slice(&16u32.to_le_bytes());
+    expected.extend_from_slice(&24u32.to_le_bytes());
+    expected.extend_from_slice(&0u32.to_le_bytes()); // header padding
     expected.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    expected.extend_from_slice(&0u32.to_le_bytes()); // tail padding
+    // 厂商 CRC32 尾块
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&fill_bytes(0, 1));
+    crc.update(&raw);
+    crc.update(&fill_bytes(0xFFFF_FFFF, 1));
+    expected.extend_from_slice(&0xCAC4u32.to_le_bytes());
+    expected.extend_from_slice(&0u32.to_le_bytes());
+    expected.extend_from_slice(&20u32.to_le_bytes());
+    expected.extend_from_slice(&0u32.to_le_bytes()); // header padding
+    expected.extend_from_slice(&crc.finalize().to_le_bytes());
 
     assert_eq!(
         chunk, &expected,
-        "FILL/RAW/FILL 3 块的 sparse 字节布局应与 AOSP 逐字节一致"
+        "FILL/RAW/FILL 3 块的 sparse 字节布局应与厂商格式逐字节一致"
     );
-    assert_eq!(chunk.len(), 28 + 16 + 4108 + 16);
+    assert_eq!(chunk.len(), 32 + 24 + (16 + 4096) + 24 + 20);
     assert_eq!(chunk.len() >> 10, 4);
     assert_eq!(build_sparse_file(&image).unwrap(), *chunk);
 
     let reports = verify_chunks(&image, &chunks, TRACE_MAX_DOWNLOAD);
     assert_eq!(reports[0].total_blks, 3);
-    assert_eq!(reports[0].total_chunks, 3);
+    assert_eq!(reports[0].total_chunks, 4);
     assert_eq!(
         reports[0].layout,
         vec![
@@ -605,10 +653,10 @@ fn merges_adjacent_fills_and_raws() {
     let chunks = build_sparse_chunks(&image, TRACE_MAX_DOWNLOAD).unwrap();
     assert_eq!(chunks.len(), 1);
     let chunk = &chunks[0];
-    assert_eq!(chunk.len(), 28 + 16 + 16 + (12 + 4096) + 16);
+    assert_eq!(chunk.len(), 32 + 24 + 24 + (16 + 4096) + 24 + 20);
 
     let reports = verify_chunks(&image, &chunks, TRACE_MAX_DOWNLOAD);
-    assert_eq!(reports[0].total_chunks, 4);
+    assert_eq!(reports[0].total_chunks, 5);
     assert_eq!(
         reports[0].layout,
         vec![
@@ -641,9 +689,9 @@ fn merges_adjacent_fills_and_raws() {
     }
     let chunks = build_sparse_chunks(&image, TRACE_MAX_DOWNLOAD).unwrap();
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].len(), 28 + 12 + 3 * 4096);
+    assert_eq!(chunks[0].len(), 32 + 16 + 3 * 4096 + 20);
     let reports = verify_chunks(&image, &chunks, TRACE_MAX_DOWNLOAD);
-    assert_eq!(reports[0].total_chunks, 1);
+    assert_eq!(reports[0].total_chunks, 2);
     assert_eq!(
         reports[0].layout,
         vec![LayoutEntry::Raw {
@@ -664,12 +712,12 @@ fn partial_final_block_is_always_raw_and_zero_padded() {
     let chunks = build_sparse_chunks(&image, TRACE_MAX_DOWNLOAD).unwrap();
     assert_eq!(chunks.len(), 1);
     let chunk = &chunks[0];
-    assert_eq!(chunk.len(), 28 + 12 + 4096);
+    assert_eq!(chunk.len(), 32 + 16 + 4096 + 20);
     assert_eq!(chunk.len() >> 10, 4);
 
     let parsed = parse_sparse(chunk);
     assert_eq!(parsed.header.total_blks, 1);
-    assert_eq!(parsed.header.total_chunks, 1);
+    assert_eq!(parsed.header.total_chunks, 2);
     assert_eq!(parsed.chunks.len(), 1);
     assert_eq!(parsed.chunks[0].start_block, 0);
     assert_eq!(parsed.chunks[0].blocks, 1);
@@ -686,7 +734,7 @@ fn partial_final_block_is_always_raw_and_zero_padded() {
     // 4095 字节全 0x5A：不足一整块 → RAW，补 1 个零字节。
     let image = vec![0x5Au8; BLOCK_SIZE - 1];
     let chunks = build_sparse_chunks(&image, TRACE_MAX_DOWNLOAD).unwrap();
-    assert_eq!(chunks[0].len(), 28 + 12 + 4096);
+    assert_eq!(chunks[0].len(), 32 + 16 + 4096 + 20);
     let parsed = parse_sparse(&chunks[0]);
     match &parsed.chunks[0].kind {
         ChunkKind::Raw { payload } => {
@@ -702,7 +750,7 @@ fn partial_final_block_is_always_raw_and_zero_padded() {
     let image = vec![0x5Au8; BLOCK_SIZE];
     let chunks = build_sparse_chunks(&image, TRACE_MAX_DOWNLOAD).unwrap();
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].len(), 28 + 16);
+    assert_eq!(chunks[0].len(), 32 + 24 + 20);
     let reports = verify_chunks(&image, &chunks, TRACE_MAX_DOWNLOAD);
     assert_eq!(
         reports[0].layout,
@@ -721,7 +769,7 @@ fn image_lengths_around_block_boundaries() {
     image.push(0x77);
     let chunks = build_sparse_chunks(&image, TRACE_MAX_DOWNLOAD).unwrap();
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].len(), 28 + 16 + 12 + 4096);
+    assert_eq!(chunks[0].len(), 32 + 24 + 16 + 4096 + 20);
     let reports = verify_chunks(&image, &chunks, TRACE_MAX_DOWNLOAD);
     assert_eq!(reports[0].total_blks, 2);
     assert_eq!(
@@ -754,7 +802,7 @@ fn image_lengths_around_block_boundaries() {
     image.extend_from_slice(&raw_block(2)[..100]);
     let chunks = build_sparse_chunks(&image, TRACE_MAX_DOWNLOAD).unwrap();
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].len(), 28 + 16 + 12 + 2 * 4096);
+    assert_eq!(chunks[0].len(), 32 + 24 + 16 + 2 * 4096 + 20);
     let reports = verify_chunks(&image, &chunks, TRACE_MAX_DOWNLOAD);
     assert_eq!(reports[0].total_blks, 3);
     assert_eq!(
@@ -776,7 +824,7 @@ fn image_lengths_around_block_boundaries() {
     let image = [0xABu8];
     let chunks = build_sparse_chunks(&image, TRACE_MAX_DOWNLOAD).unwrap();
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].len(), 28 + 12 + 4096);
+    assert_eq!(chunks[0].len(), 32 + 16 + 4096 + 20);
     let reports = verify_chunks(&image, &chunks, TRACE_MAX_DOWNLOAD);
     assert_eq!(
         reports[0].layout,
@@ -790,10 +838,10 @@ fn image_lengths_around_block_boundaries() {
 #[test]
 fn empty_image_yields_single_header_only_chunk() {
     // AOSP: sparse_file_new(4096, 0) + resparse 仍产出 1 个 sparse 文件：
-    // total_blks = 0, total_chunks = 0，仅 28 字节文件头。
+    // total_blks = 0；厂商仍写 32 字节文件头和 1 个 CRC32 尾块。
     let chunks = build_sparse_chunks(&[], TRACE_MAX_DOWNLOAD).unwrap();
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].len(), 28);
+    assert_eq!(chunks[0].len(), 52);
     let parsed = parse_sparse(&chunks[0]);
     assert_eq!(
         parsed.header,
@@ -801,17 +849,17 @@ fn empty_image_yields_single_header_only_chunk() {
             magic: SPARSE_MAGIC,
             major_version: 1,
             minor_version: 0,
-            file_hdr_sz: 28,
-            chunk_hdr_sz: 12,
+            file_hdr_sz: 32,
+            chunk_hdr_sz: 16,
             blk_sz: 4096,
             total_blks: 0,
-            total_chunks: 0,
+            total_chunks: 1,
             image_checksum: 0,
         }
     );
     assert!(parsed.chunks.is_empty());
     let reports = verify_chunks(&[], &chunks, TRACE_MAX_DOWNLOAD);
-    assert_eq!(reports[0].file_len, 28);
+    assert_eq!(reports[0].file_len, 52);
     assert_eq!(reports[0].kb, 0);
     assert_eq!(build_sparse_file(&[]).unwrap(), chunks[0]);
 
@@ -837,12 +885,12 @@ fn fixture_images_match_trace_and_round_trip() {
     // bootloader.ubi 90112B 与 apn.bin 17348B 是当前包尺寸（旧 trace 中旧包分别 104/12 KB）。
     let cases: [(&str, usize, usize, usize); 6] = [
         // (夹具名, 原始字节数, sparse chunk 字节数, KB = bytes >> 10)
-        ("partition.bin", 2_188, 4_136, 4),
-        ("bootloader.ubi", 90_112, 90_152, 88),
-        ("ReliableData.bin", 65_536, 4_152, 4),
-        ("updater.bin", 4_096, 44, 0),
-        ("fwcerts.bin", 2_036, 4_136, 4),
-        ("apn.bin", 17_348, 20_520, 20),
+        ("partition.bin", 2_188, 4_164, 4),
+        ("bootloader.ubi", 90_112, 90_180, 88),
+        ("ReliableData.bin", 65_536, 4_188, 4),
+        ("updater.bin", 4_096, 76, 0),
+        ("fwcerts.bin", 2_036, 4_164, 4),
+        ("apn.bin", 17_348, 20_548, 20),
     ];
     for (name, image_len, expected_len, expected_kb) in cases {
         let image = fixture(name);
@@ -867,7 +915,7 @@ fn fixture_images_match_trace_and_round_trip() {
     let chunks = build_sparse_chunks(&image, TRACE_MAX_DOWNLOAD).unwrap();
     let reports = verify_chunks(&image, &chunks, TRACE_MAX_DOWNLOAD);
     assert_eq!(reports[0].total_blks, 16);
-    assert_eq!(reports[0].total_chunks, 2);
+    assert_eq!(reports[0].total_chunks, 3);
     assert_eq!(
         reports[0].layout,
         vec![
@@ -943,7 +991,7 @@ fn cp_bin_splits_into_two_chunks_within_limit() {
     );
     assert_eq!(
         reports.iter().map(|r| r.file_len).collect::<Vec<_>>(),
-        vec![1_830_964, 1_400_884]
+        vec![1_830_996, 1_400_916]
     );
     assert_eq!(
         reports.iter().map(|r| r.kb).collect::<Vec<_>>(),
@@ -964,7 +1012,7 @@ fn cp_bin_splits_into_two_chunks_within_limit() {
             "每个 chunk 都必须拥有真实块"
         );
     }
-    assert_eq!(reports[0].total_chunks, 2);
+    assert_eq!(reports[0].total_chunks, 3);
     assert_eq!(
         reports[0].layout,
         vec![
@@ -978,7 +1026,7 @@ fn cp_bin_splits_into_two_chunks_within_limit() {
             },
         ]
     );
-    assert_eq!(reports[1].total_chunks, 2);
+    assert_eq!(reports[1].total_chunks, 3);
     assert_eq!(
         reports[1].layout,
         vec![
@@ -996,7 +1044,7 @@ fn cp_bin_splits_into_two_chunks_within_limit() {
     // 第 1 个 chunk 的 RAW 载荷与「整张镜像作为单文件」的前 447 块逐字节一致；
     // 随后是末尾 DONT_CARE(342 块) 的 12 字节头（单文件在前 447 块之后则是下一段 RAW）。
     let single = build_sparse_file(&image).unwrap();
-    let raw_start = 28 + 12; // 跳过文件头与 RAW chunk 头（chunk_sz 不同：789 vs 447）
+    let raw_start = 32 + 16; // 跳过厂商文件头与 RAW chunk 头（chunk_sz 不同：789 vs 447）
     let raw_end = raw_start + 447 * BLOCK_SIZE;
     assert_eq!(
         &single[raw_start..raw_end],
@@ -1007,15 +1055,17 @@ fn cp_bin_splits_into_two_chunks_within_limit() {
     trailing_skip_header.extend_from_slice(&0xCAC3u16.to_le_bytes());
     trailing_skip_header.extend_from_slice(&0u16.to_le_bytes());
     trailing_skip_header.extend_from_slice(&342u32.to_le_bytes());
-    trailing_skip_header.extend_from_slice(&12u32.to_le_bytes());
-    assert_eq!(&chunks[0][raw_end..], &trailing_skip_header[..]);
+    trailing_skip_header.extend_from_slice(&16u32.to_le_bytes());
+    trailing_skip_header.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(&chunks[0][raw_end..raw_end + 16], &trailing_skip_header[..]);
     // 第 2 个 chunk 以 447 块 DONT_CARE 开头（chunk_sz=447，total_sz=12）。
     let mut leading_skip_header = Vec::new();
     leading_skip_header.extend_from_slice(&0xCAC3u16.to_le_bytes());
     leading_skip_header.extend_from_slice(&0u16.to_le_bytes());
     leading_skip_header.extend_from_slice(&447u32.to_le_bytes());
-    leading_skip_header.extend_from_slice(&12u32.to_le_bytes());
-    assert_eq!(&chunks[1][28..28 + 12], &leading_skip_header[..]);
+    leading_skip_header.extend_from_slice(&16u32.to_le_bytes());
+    leading_skip_header.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(&chunks[1][32..32 + 16], &leading_skip_header[..]);
 }
 
 #[test]
@@ -1030,10 +1080,10 @@ fn dsp_bin_single_chunk_matches_trace() {
     // 28 + 12 + 244*4096 = 999,464 B = 976 KB，与参考 trace
     // `Sending sparse 'dsp' 1/1 (976 KB)...` 完全一致。
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].len(), 999_464);
+    assert_eq!(chunks[0].len(), 999_492);
     assert_eq!(chunks[0].len() >> 10, 976);
     assert_eq!(reports[0].total_blks, 244);
-    assert_eq!(reports[0].total_chunks, 1);
+    assert_eq!(reports[0].total_chunks, 2);
     assert_eq!(
         reports[0].layout,
         vec![LayoutEntry::Raw {
@@ -1083,7 +1133,7 @@ fn old_package_trace_parity_three_chunks() {
     assert_eq!(reports.len(), 3, "964 块 @ 1,835,008 应切成 3 个 chunk");
     assert_eq!(
         reports.iter().map(|r| r.file_len).collect::<Vec<_>>(),
-        vec![1_830_964, 1_830_976, 286_772]
+        vec![1_830_996, 1_831_012, 286_804]
     );
     assert_eq!(
         reports.iter().map(|r| r.kb).collect::<Vec<_>>(),
@@ -1157,7 +1207,7 @@ fn one_eighth_rule_splits_and_stops() {
     assert_eq!(reports.len(), 4);
     assert_eq!(
         reports.iter().map(|r| r.file_len).collect::<Vec<_>>(),
-        vec![61_492, 61_504, 61_504, 20_532]
+        vec![61_524, 61_540, 61_540, 20_564]
     );
     assert_eq!(
         reports.iter().map(|r| r.kb).collect::<Vec<_>>(),
@@ -1245,7 +1295,7 @@ fn one_eighth_rule_splits_and_stops() {
     let chunks = build_sparse_chunks(&image, max).unwrap();
     let reports = verify_chunks(&image, &chunks, max);
     assert_eq!(reports.len(), 2);
-    assert_eq!(reports[0].file_len, 61_508);
+    assert_eq!(reports[0].file_len, 61_548);
     assert_eq!(
         reports[0].layout,
         vec![
@@ -1264,7 +1314,7 @@ fn one_eighth_rule_splits_and_stops() {
             },
         ]
     );
-    assert_eq!(reports[1].file_len, 41_012);
+    assert_eq!(reports[1].file_len, 41_044);
     assert_eq!(
         reports[1].layout,
         vec![
@@ -1298,7 +1348,7 @@ fn one_eighth_rule_splits_and_stops() {
     let chunks = build_sparse_chunks(&image, max).unwrap();
     let reports = verify_chunks(&image, &chunks, max);
     assert_eq!(reports.len(), 2);
-    assert_eq!(reports[0].file_len, 61_520);
+    assert_eq!(reports[0].file_len, 61_564);
     assert_eq!(
         reports[0].layout,
         vec![
@@ -1321,7 +1371,7 @@ fn one_eighth_rule_splits_and_stops() {
             },
         ]
     );
-    assert_eq!(reports[1].file_len, 41_012);
+    assert_eq!(reports[1].file_len, 41_044);
     assert_eq!(
         reports[1].layout,
         vec![
@@ -1363,11 +1413,11 @@ fn max_download_size_lower_bound_is_vendor_0x1067() {
         );
     }
 
-    // 0x1068 = 4200：恰好容纳「1 个 RAW 块」的最小 sparse 文件（28+12+4096=4136）。
+    // 0x1068 = 4200：恰好容纳带厂商头与 CRC32 的「1 个 RAW 块」（4164 字节）。
     let image = raw_block(1);
     let chunks = build_sparse_chunks(&image, MIN_ALLOWED_MAX).unwrap();
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].len(), 4136);
+    assert_eq!(chunks[0].len(), 4164);
     verify_chunks(&image, &chunks, MIN_ALLOWED_MAX);
     eprintln!(
         "min max {MIN_ALLOWED_MAX}: 1 raw block -> {} bytes ({} KB)",
@@ -1389,7 +1439,7 @@ fn tiny_max_download_size_never_emits_empty_or_oversized_chunks() {
     let reports = verify_chunks(&image, &chunks, max);
     assert_eq!(
         reports.iter().map(|r| r.file_len).collect::<Vec<_>>(),
-        vec![4_148, 4_160, 4_160, 4_148]
+        vec![4_180, 4_196, 4_196, 4_180]
     );
     assert_eq!(
         reports[0].layout,
@@ -1470,7 +1520,7 @@ fn tiny_max_download_size_never_emits_empty_or_oversized_chunks() {
     let reports = verify_chunks(&image, &chunks, max);
     assert_eq!(
         reports.iter().map(|r| r.file_len).collect::<Vec<_>>(),
-        vec![88, 4_148]
+        vec![140, 4_180]
     );
     assert_eq!(
         reports[0].layout,
@@ -1622,7 +1672,7 @@ fn synthetic_cp_dsp_sizes_match_real_images() {
     assert_eq!(reports.len(), 2);
     assert_eq!(
         reports.iter().map(|r| r.file_len).collect::<Vec<_>>(),
-        vec![1_830_964, 1_400_884]
+        vec![1_830_996, 1_400_916]
     );
     assert_eq!(
         reports.iter().map(|r| r.kb).collect::<Vec<_>>(),
@@ -1633,7 +1683,7 @@ fn synthetic_cp_dsp_sizes_match_real_images() {
     let chunks = build_sparse_chunks(&dsp, TRACE_MAX_DOWNLOAD).unwrap();
     let reports = verify_chunks(&dsp, &chunks, TRACE_MAX_DOWNLOAD);
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].file_len, 999_464);
+    assert_eq!(reports[0].file_len, 999_492);
     assert_eq!(reports[0].kb, 976);
     assert_eq!(reports[0].total_blks, 244);
 }
@@ -1651,7 +1701,7 @@ fn path_api_matches_bytes_api_and_reports_errors() {
     let from_path = build_sparse_chunks_from_path(&path, TRACE_MAX_DOWNLOAD).unwrap();
     assert_eq!(from_path, from_bytes);
     assert_eq!(from_path.len(), 1);
-    assert_eq!(from_path[0].len(), 4136);
+    assert_eq!(from_path[0].len(), 4164);
 
     // 上限过小时在读文件前就拒绝（与厂商先检查上限再处理镜像的顺序一致）。
     assert_eq!(

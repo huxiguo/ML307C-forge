@@ -106,7 +106,8 @@ start_download
   └─ 返回；后续全部通过事件上报
 
 watcher
-  ├─ 新端口 → DEVICE_NEW + 日志；按选项决定 AutoEnable
+  ├─ 串口候选筛选：ASR 描述符准入；未知端口先做 SMUX 握手
+  ├─ 仅已识别设备 → DEVICE_NEW + 日志；按选项决定 AutoEnable
   ├─ 端口消失 → 通知会话 stop + OFFLINE 事件 + 移出设备表
   └─ 回收已结束的会话线程（session_active=false）
 

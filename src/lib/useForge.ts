@@ -16,7 +16,6 @@ import {
 } from "./commands";
 import { MAX_LOG_LINES, PRODUCTION_HINT } from "./constants";
 import {
-  clampPercent,
   formatBytes,
   formatClock,
   formatDuration,
@@ -108,18 +107,6 @@ export function useForge() {
       ? selectedImageBytes(preview.value.commands, selectedGroups.value, options.value.productionMode)
       : 0,
   );
-
-  /** 全局进度：单设备即设备进度，多设备取平均。 */
-  const progress = computed(() => {
-    if (!preview.value) return 0;
-    if (phase.value === "success") return 100;
-    if (!devices.value.length || selectedWeightValue.value <= 0) return 0;
-    const total = devices.value.reduce(
-      (sum, device) => sum + clampPercent((device.progress / selectedWeightValue.value) * 100),
-      0,
-    );
-    return clampPercent(total / devices.value.length);
-  });
 
   const engineReady = computed(() => engine.value.loaded);
 
@@ -660,7 +647,6 @@ export function useForge() {
     const target = window as Window & { __gb05?: DemoDebugState };
     target.__gb05 = {
       phase: phase.value,
-      progress: progress.value,
       devices: devices.value.length,
       logs: logs.value.length,
     };
@@ -679,7 +665,7 @@ export function useForge() {
     },
   );
 
-  watch([phase, progress, () => devices.value.length, () => logs.value.length], publishDebugState, {
+  watch([phase, () => devices.value.length, () => logs.value.length], publishDebugState, {
     immediate: true,
   });
 
@@ -738,7 +724,6 @@ export function useForge() {
     selectedSteps,
     selectedWeightValue,
     selectedBytes,
-    progress,
     // 操作
     dismissToast,
     handleClearLogs,

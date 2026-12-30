@@ -17,6 +17,7 @@
 //! This module is transport-agnostic: [`FastbootClient`] talks to a [`Link`]
 //! implementation (the SMUX connection in `smux.rs`, or a mock in tests).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -46,6 +47,18 @@ pub trait Link: Send {
     fn send_command(&mut self, command: &str) -> Result<(), String>;
     /// Send image data as `ABOOT_DATA` frames (splitting according to MTU).
     fn send_data(&mut self, data: &[u8]) -> Result<(), String>;
+    /// Submit image data without forcing the transport to drain at the end.
+    ///
+    /// The default keeps simple/mock links immediate. Transports that can
+    /// overlap queued writes override this and pair it with [`Link::flush_data`].
+    fn send_data_deferred(&mut self, data: &[u8]) -> Result<(), String> {
+        self.send_data(data)
+    }
+    /// Wait for all data submitted by [`Link::send_data_deferred`] to drain.
+    /// Links without deferred buffering use this no-op default.
+    fn flush_data(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Wait up to `timeout` for the next link event.
     ///
     /// `Ok(None)` means the timeout elapsed without an event. `Err` means the
@@ -65,8 +78,11 @@ pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for the final `complete` command (device waits for background
 /// erase/write operations). The vendor trace took ~8s; allow more headroom.
 pub const COMPLETE_TIMEOUT: Duration = Duration::from_secs(180);
-/// Data is written in 1024-byte blocks, matching the vendor fastboot layer.
-pub const DATA_CHUNK: usize = 1024;
+/// Image data block size used by the vendor fastboot layer. Keeping the
+/// official 1024-byte submission cadence preserves the device's expected
+/// frame/write rhythm; `send_data_deferred` removes the old synchronous flush
+/// after each block without changing that wire behaviour.
+pub const DATA_SEND_BLOCK: usize = 1024;
 /// Polling granularity while waiting for a response.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 
@@ -87,6 +103,9 @@ pub struct FastbootClient {
     stop: Arc<AtomicBool>,
     timeout: Duration,
     complete_timeout: Duration,
+    /// Terminal events observed while polling asynchronous progress during a
+    /// data send. `wait_status` consumes these before reading the link again.
+    pending_events: VecDeque<LinkEvent>,
 }
 
 impl FastbootClient {
@@ -103,6 +122,7 @@ impl FastbootClient {
             stop,
             timeout: DEFAULT_COMMAND_TIMEOUT,
             complete_timeout: COMPLETE_TIMEOUT,
+            pending_events: VecDeque::new(),
         }
     }
 
@@ -159,7 +179,8 @@ impl FastbootClient {
     /// Download `data` as one `download:<size>` transaction.
     ///
     /// Sends `download:<8 hex size>`, waits for `DATA<hex size>` (or `OKAY`),
-    /// writes the bytes in 1024-byte chunks, and waits for the final `OKAY`.
+    /// submits the bytes in vendor-sized 1024-byte deferred blocks, and waits
+    /// for the final `OKAY`.
     pub fn download(&mut self, data: &[u8]) -> Result<(), String> {
         let size = data.len();
         if size > u32::MAX as usize {
@@ -177,15 +198,22 @@ impl FastbootClient {
             }
             Status::Okay(_) => {}
         }
+        // Preserve the vendor fastboot layer's 1024-byte frame cadence. Each
+        // deferred send still writes its frame to the OS, but does not wait for
+        // the UART/USB wire to drain after every block. Consume asynchronous
+        // device progress between blocks so the UI advances during the send.
         let mut offset = 0usize;
         while offset < data.len() {
             if self.cancelled() {
                 return Err("stopped".to_string());
             }
-            let end = (offset + DATA_CHUNK).min(data.len());
-            self.link.send_data(&data[offset..end])?;
+            let end = (offset + DATA_SEND_BLOCK).min(data.len());
+            self.link.send_data_deferred(&data[offset..end])?;
             offset = end;
+            self.drain_async_events()?;
         }
+        // One physical drain boundary per download:<size> transaction.
+        self.link.flush_data()?;
         match self.wait_status(None, self.timeout)? {
             Status::Okay(_) => Ok(()),
             Status::Data(_) => Err("unexpected DATA response after payload".to_string()),
@@ -244,6 +272,109 @@ impl FastbootClient {
         self.link.close();
     }
 
+    /// Consume already-queued log/progress events without blocking.
+    ///
+    /// A final `OKAY`/`FAIL` (or any malformed/unknown response) is retained and
+    /// handled in order by `wait_status`; only asynchronous `INFO`/`PROG`
+    /// responses are acted on here.
+    fn drain_async_events(&mut self) -> Result<(), String> {
+        loop {
+            if self.cancelled() {
+                return Err("stopped".to_string());
+            }
+            let event = match self.link.recv(Duration::ZERO) {
+                Ok(event) => event,
+                Err(err) => {
+                    if self.cancelled() || err.contains("stopped") {
+                        return Err("stopped".to_string());
+                    }
+                    return Err(format!("设备连接已断开：{err}"));
+                }
+            };
+            let Some(event) = event else {
+                return Ok(());
+            };
+            if let LinkEvent::Response(raw) = &event {
+                let line = raw.trim_end_matches(['\r', '\n', '\0']);
+                if !line.is_empty() && !line.starts_with("INFO") && !line.starts_with("PROG") {
+                    self.pending_events.push_back(event);
+                    return Ok(());
+                }
+            }
+            // Logs/INFO/PROG are asynchronous and safe to apply immediately.
+            // Closed/Upload are handled by the same common event path.
+            let _ = self.handle_link_event(event, None)?;
+        }
+    }
+
+    /// Apply one link event. Returns a terminal fastboot status when one is
+    /// reached; asynchronous logs/progress return `None`.
+    fn handle_link_event(
+        &mut self,
+        event: LinkEvent,
+        max_data: Option<u64>,
+    ) -> Result<Option<Status>, String> {
+        match event {
+            LinkEvent::Log(text) => {
+                for line in text.lines() {
+                    let line = line.trim_end_matches('\r');
+                    if !line.is_empty() {
+                        self.log(format!("#=> {line}"));
+                    }
+                }
+                Ok(None)
+            }
+            LinkEvent::Upload(_) => {
+                // Only used by `upload`/read-back, which the flasher does not use.
+                Ok(None)
+            }
+            LinkEvent::Closed(reason) => Err(format!("设备连接已断开：{reason}")),
+            LinkEvent::Response(raw) => {
+                let line = raw.trim_end_matches(['\r', '\n', '\0']);
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                if line.len() < 4 {
+                    return Err(format!("status malformed ({} bytes)", line.len()));
+                }
+                let (status, rest) = line.split_at(4);
+                match status {
+                    "INFO" => {
+                        self.log(format!("(flasher) {rest}"));
+                        Ok(None)
+                    }
+                    "PROG" => {
+                        if let Some(percent) = parse_progress(rest) {
+                            (self.progress)(percent);
+                        }
+                        Ok(None)
+                    }
+                    "OKAY" => Ok(Some(Status::Okay(rest.to_string()))),
+                    "FAIL" => {
+                        if rest.is_empty() {
+                            Err("remote failure".to_string())
+                        } else {
+                            Err(format!("remote: {rest}"))
+                        }
+                    }
+                    "DATA" => {
+                        let Some(limit) = max_data else {
+                            return Err("unknown status code: DATA".to_string());
+                        };
+                        let Some(size) = parse_data_size(rest) else {
+                            return Err(format!("status malformed: DATA{rest}"));
+                        };
+                        if size > limit {
+                            return Err(format!("data size too large ({size})"));
+                        }
+                        Ok(Some(Status::Data(size)))
+                    }
+                    other => Err(format!("unknown status code: {other}")),
+                }
+            }
+        }
+    }
+
     /// Read events until a terminal status (`OKAY`/`FAIL`/`DATA`) arrives.
     fn wait_status(
         &mut self,
@@ -260,73 +391,22 @@ impl FastbootClient {
                 return Err(format!("等待设备响应超时（{} ms）", timeout.as_millis()));
             }
             let slice = (deadline - now).min(WAIT_SLICE);
-            let event = match self.link.recv(slice) {
-                Ok(event) => event,
-                Err(err) => {
-                    if self.cancelled() || err.contains("stopped") {
-                        return Err("stopped".to_string());
+            let event = if let Some(event) = self.pending_events.pop_front() {
+                Some(event)
+            } else {
+                match self.link.recv(slice) {
+                    Ok(event) => event,
+                    Err(err) => {
+                        if self.cancelled() || err.contains("stopped") {
+                            return Err("stopped".to_string());
+                        }
+                        return Err(format!("设备连接已断开：{err}"));
                     }
-                    return Err(format!("设备连接已断开：{err}"));
                 }
             };
             let Some(event) = event else { continue };
-            match event {
-                LinkEvent::Log(text) => {
-                    for line in text.lines() {
-                        let line = line.trim_end_matches('\r');
-                        if !line.is_empty() {
-                            self.log(format!("#=> {line}"));
-                        }
-                    }
-                }
-                LinkEvent::Upload(_) => {
-                    // Only used by `upload`/read-back, which the flasher does not use.
-                }
-                LinkEvent::Closed(reason) => {
-                    return Err(format!("设备连接已断开：{reason}"));
-                }
-                LinkEvent::Response(raw) => {
-                    let line = raw.trim_end_matches(['\r', '\n', '\0']);
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if line.len() < 4 {
-                        return Err(format!("status malformed ({} bytes)", line.len()));
-                    }
-                    let (status, rest) = line.split_at(4);
-                    match status {
-                        "INFO" => {
-                            self.log(format!("(flasher) {rest}"));
-                        }
-                        "PROG" => {
-                            if let Some(percent) = parse_progress(rest) {
-                                (self.progress)(percent);
-                            }
-                        }
-                        "OKAY" => return Ok(Status::Okay(rest.to_string())),
-                        "FAIL" => {
-                            if rest.is_empty() {
-                                return Err("remote failure".to_string());
-                            }
-                            return Err(format!("remote: {rest}"));
-                        }
-                        "DATA" => {
-                            let Some(limit) = max_data else {
-                                return Err("unknown status code: DATA".to_string());
-                            };
-                            let Some(size) = parse_data_size(rest) else {
-                                return Err(format!("status malformed: DATA{rest}"));
-                            };
-                            if size > limit {
-                                return Err(format!("data size too large ({size})"));
-                            }
-                            return Ok(Status::Data(size));
-                        }
-                        other => {
-                            return Err(format!("unknown status code: {other}"));
-                        }
-                    }
-                }
+            if let Some(status) = self.handle_link_event(event, max_data)? {
+                return Ok(status);
             }
         }
     }
@@ -575,11 +655,14 @@ mod tests {
         let reassembled: Vec<u8> = state.data.iter().flatten().copied().collect();
         assert_eq!(reassembled, payload);
         assert_eq!(state.data.iter().map(Vec::len).collect::<Vec<_>>(), vec![1024, 1024, 512]);
+        assert_eq!(state.flushes, 1);
     }
 
     struct RecordingState {
         commands: Vec<String>,
         data: Vec<Vec<u8>>,
+        flushes: usize,
+        timeline: Vec<String>,
     }
 
     struct RecordingLink {
@@ -594,6 +677,8 @@ mod tests {
                 state: Arc::new(std::sync::Mutex::new(RecordingState {
                     commands: Vec::new(),
                     data: Vec::new(),
+                    flushes: 0,
+                    timeline: Vec::new(),
                 })),
                 script: script.into(),
                 events: VecDeque::new(),
@@ -610,13 +695,67 @@ mod tests {
             Ok(())
         }
         fn send_data(&mut self, data: &[u8]) -> Result<(), String> {
-            self.state.lock().unwrap().data.push(data.to_vec());
+            let mut state = self.state.lock().unwrap();
+            state.timeline.push(format!("send:{}", data.len()));
+            state.data.push(data.to_vec());
+            Ok(())
+        }
+        fn flush_data(&mut self) -> Result<(), String> {
+            let mut state = self.state.lock().unwrap();
+            state.flushes += 1;
+            state.timeline.push("flush".to_string());
             Ok(())
         }
         fn recv(&mut self, _timeout: Duration) -> Result<Option<LinkEvent>, String> {
             Ok(self.events.pop_front())
         }
         fn close(&mut self) {}
+    }
+
+    #[test]
+    fn download_preserves_1024_blocks_reports_progress_and_flushes_once() {
+        let payload_len = DATA_SEND_BLOCK + 123;
+        let link = RecordingLink::new(vec![vec![
+            response(&format!("DATA{payload_len:08x}")),
+            response("PROG11"),
+            response("PROG22"),
+            response("OKAY"),
+        ]]);
+        let state = link.state.clone();
+        let progress_state = state.clone();
+        let mut client = FastbootClient::new(
+            Box::new(link),
+            Arc::new(|_| {}),
+            Arc::new(move |value| {
+                progress_state
+                    .lock()
+                    .unwrap()
+                    .timeline
+                    .push(format!("progress:{value}"));
+            }),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let payload = vec![0x5a; payload_len];
+        client.download(&payload).unwrap();
+
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.data.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![DATA_SEND_BLOCK, 123]
+        );
+        assert_eq!(state.data.iter().flatten().copied().collect::<Vec<_>>(), payload);
+        assert_eq!(state.flushes, 1);
+        assert_eq!(
+            state.timeline,
+            vec![
+                format!("send:{DATA_SEND_BLOCK}"),
+                "progress:11".to_string(),
+                "progress:22".to_string(),
+                "send:123".to_string(),
+                "flush".to_string(),
+            ]
+        );
     }
 
     #[test]

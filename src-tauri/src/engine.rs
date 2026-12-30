@@ -30,11 +30,16 @@ use crate::events::{self, DeviceView};
 use crate::package::{self, PackageOptions, PackagePreview};
 use crate::serial::{self, PortInfo, SerialTransport, TransportIo};
 use crate::session::{self, SessionParams};
+use crate::smux::{SmuxConfig, SmuxConnection};
 
 /// Default UART baud rate.
 const DEFAULT_BAUD_RATE: u32 = 115_200;
 /// Device discovery polling interval.
 const WATCH_INTERVAL: Duration = Duration::from_millis(300);
+/// A non-ASR USB/UART candidate must complete SMUX handshake within this time.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Do not repeatedly open an unidentified port on every watcher tick.
+const PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// How long `stop_download` waits for session threads before detaching them.
 const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Human-readable engine label surfaced through `engine_status`.
@@ -305,6 +310,47 @@ fn has_at_description(port: &PortInfo) -> bool {
         .as_deref()
         .map(|text| text.to_ascii_uppercase().contains("AT"))
         .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortAdmission {
+    /// Identified as an ASR Download Mode (BootROM) endpoint.
+    Boot,
+    /// ASR running-mode endpoint, exposed only when AT fallback is enabled.
+    AtFallback,
+    /// No identifying metadata: must prove ASR protocol compatibility.
+    Probe,
+    /// Enumerated by the OS but not eligible as a flashing device.
+    Ignore,
+}
+
+fn port_admission(port: &PortInfo, options: &StartOptions) -> PortAdmission {
+    if is_boot_port(port) {
+        return PortAdmission::Boot;
+    }
+    if is_at_port(port) {
+        return if options.at_fallback {
+            PortAdmission::AtFallback
+        } else {
+            PortAdmission::Ignore
+        };
+    }
+    if options.usb_only {
+        PortAdmission::Ignore
+    } else {
+        PortAdmission::Probe
+    }
+}
+
+/// Probe an otherwise unidentified USB/UART bridge with the real ASR SMUX
+/// handshake. Only a completed preamble + HELLO exchange admits it as a device.
+fn probe_asr_protocol(path: &str, baud_rate: u32) -> bool {
+    let Ok(connection) = SmuxConnection::open_serial(path, baud_rate, SmuxConfig::default()) else {
+        return false;
+    };
+    let compatible = connection.wait_ready(PROBE_TIMEOUT).is_ok();
+    connection.disconnect();
+    compatible
 }
 
 fn make_view(port: &PortInfo) -> DeviceView {
@@ -910,11 +956,12 @@ enum WatchAction {
 }
 
 fn watcher_loop(stop: Arc<AtomicBool>, generation: u64) {
+    let mut probe_cache: HashMap<String, (String, Instant, bool)> = HashMap::new();
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let Some(actions) = poll_devices(generation) else {
+        let Some(actions) = poll_devices(generation, &mut probe_cache) else {
             break;
         };
         for action in actions {
@@ -971,13 +1018,50 @@ fn watcher_loop(stop: Arc<AtomicBool>, generation: u64) {
 }
 
 /// Poll serial ports once. Returns `None` when the watcher should exit.
-fn poll_devices(generation: u64) -> Option<Vec<WatchAction>> {
+fn poll_devices(
+    generation: u64,
+    probe_cache: &mut HashMap<String, (String, Instant, bool)>,
+) -> Option<Vec<WatchAction>> {
     let ports = serial::list_ports();
+    let present: HashSet<String> = ports.iter().map(|port| port.path.clone()).collect();
+    probe_cache.retain(|path, _| present.contains(path));
     let ordered_paths: Vec<String> = ports.iter().map(|port| port.path.clone()).collect();
     let current: HashMap<String, PortInfo> = ports
         .into_iter()
         .map(|port| (port.path.clone(), port))
         .collect();
+
+    // Protocol probing may block on serial I/O, so do it before taking the
+    // global engine lock. Metadata-identified ASR boot ports need no probe.
+    let preflight_options = {
+        let inner = lock_state();
+        if !inner.running || inner.generation != generation {
+            return None;
+        }
+        inner.options.clone()
+    };
+    if let Some(options) = preflight_options {
+        for port in current.values() {
+            if port_admission(port, &options) != PortAdmission::Probe {
+                continue;
+            }
+            let signature = port.stable_id.clone();
+            let should_probe = probe_cache
+                .get(&port.path)
+                .map(|(cached_signature, checked_at, _)| {
+                    cached_signature != &signature
+                        || checked_at.elapsed() >= PROBE_RETRY_INTERVAL
+                })
+                .unwrap_or(true);
+            if should_probe {
+                let compatible = probe_asr_protocol(&port.path, options.baud_rate);
+                probe_cache.insert(
+                    port.path.clone(),
+                    (signature, Instant::now(), compatible),
+                );
+            }
+        }
+    }
     let mut actions: Vec<WatchAction> = Vec::new();
 
     {
@@ -1017,24 +1101,39 @@ fn poll_devices(generation: u64) -> Option<Vec<WatchAction>> {
             if inner.devices.contains_key(path) {
                 continue;
             }
+            let Some(opts) = options.as_ref() else {
+                continue;
+            };
+            let admission = port_admission(port, opts);
+            if admission == PortAdmission::Ignore {
+                continue;
+            }
+            if admission == PortAdmission::Probe {
+                let verified = probe_cache
+                    .get(path)
+                    .map(|(signature, checked_at, compatible)| {
+                        signature == &port.stable_id
+                            && *compatible
+                            && checked_at.elapsed() < PROBE_RETRY_INTERVAL
+                    })
+                    .unwrap_or(false);
+                if !verified {
+                    continue;
+                }
+            }
             let view = Arc::new(Mutex::new(make_view(port)));
             let location = device_location(port);
             let boot = is_boot_port(port);
             let at = is_at_port(port);
             let at_auto = at && has_at_description(port);
-            let auto_enable = match &options {
-                Some(opts) => {
-                    let channel_allowed = if opts.usb_only {
-                        boot || (opts.at_fallback && at_auto)
-                    } else {
-                        !at || (opts.at_fallback && at_auto)
-                    };
-                    (opts.usb_auto_enable || (boot && at_fallback_pending))
-                        && channel_allowed
-                        && !(opts.enable_once && attempted.contains(&location))
-                }
-                None => false,
+            let channel_allowed = if opts.usb_only {
+                boot || (opts.at_fallback && at_auto)
+            } else {
+                !at || (opts.at_fallback && at_auto)
             };
+            let auto_enable = (opts.usb_auto_enable || (boot && at_fallback_pending))
+                && channel_allowed
+                && !(opts.enable_once && attempted.contains(&location));
             inner.devices.insert(
                 path.clone(),
                 DeviceEntry {
@@ -1113,6 +1212,7 @@ mod tests {
         assert!(is_boot_port(&boot));
         assert!(!is_at_port(&boot));
         assert_eq!(device_location(&boot), "Port_#0003.Hub_#0006");
+        assert_eq!(port_admission(&boot, &StartOptions::default()), PortAdmission::Boot);
 
         let at = PortInfo {
             path: "COM8".to_string(),
@@ -1128,6 +1228,12 @@ mod tests {
         assert!(!is_boot_port(&at));
         assert!(is_at_port(&at));
         assert_eq!(device_location(&at), "COM8");
+        assert_eq!(port_admission(&at, &StartOptions::default()), PortAdmission::Ignore);
+        let at_options = StartOptions {
+            at_fallback: true,
+            ..StartOptions::default()
+        };
+        assert_eq!(port_admission(&at, &at_options), PortAdmission::AtFallback);
 
         let uart = PortInfo {
             path: "COM1".to_string(),
@@ -1143,6 +1249,26 @@ mod tests {
         assert!(!is_boot_port(&uart));
         assert!(!is_at_port(&uart));
         assert_eq!(device_location(&uart), "COM1");
+        let usb_options = StartOptions {
+            usb_only: true,
+            ..StartOptions::default()
+        };
+        assert_eq!(port_admission(&uart, &usb_options), PortAdmission::Ignore);
+        assert_eq!(port_admission(&uart, &StartOptions::default()), PortAdmission::Probe);
+
+        let ch340 = PortInfo {
+            path: "COM22".to_string(),
+            vendor_id: Some(0x1A86),
+            product_id: Some(0x7523),
+            serial_number: None,
+            product: Some("USB-SERIAL CH340".to_string()),
+            manufacturer: Some("wch.cn".to_string()),
+            is_usb: true,
+            location_info: None,
+            stable_id: "COM22".to_string(),
+        };
+        assert_eq!(port_admission(&ch340, &usb_options), PortAdmission::Ignore);
+        assert_eq!(port_admission(&ch340, &StartOptions::default()), PortAdmission::Probe);
     }
 
     #[test]

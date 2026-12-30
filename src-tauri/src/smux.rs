@@ -1457,6 +1457,14 @@ impl ClientInner {
     }
 
     fn send_data(&self, data: &[u8]) -> Result<(), SmuxError> {
+        self.send_data_with_flush(data, true)
+    }
+
+    fn send_data_deferred(&self, data: &[u8]) -> Result<(), SmuxError> {
+        self.send_data_with_flush(data, false)
+    }
+
+    fn send_data_with_flush(&self, data: &[u8], flush_at_end: bool) -> Result<(), SmuxError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -1466,7 +1474,7 @@ impl ClientInner {
             .chunks(mtu)
             .map(|chunk| Frame::new(FrameType::AbootData, chunk.to_vec()))
             .collect();
-        self.send_frames(&frames)
+        self.send_frames_with_flush(&frames, flush_at_end)
     }
 
     fn send_frame(&self, frame: Frame) -> Result<(), SmuxError> {
@@ -1474,6 +1482,14 @@ impl ClientInner {
     }
 
     fn send_frames(&self, frames: &[Frame]) -> Result<(), SmuxError> {
+        self.send_frames_with_flush(frames, true)
+    }
+
+    fn send_frames_with_flush(
+        &self,
+        frames: &[Frame],
+        flush_at_end: bool,
+    ) -> Result<(), SmuxError> {
         if frames.is_empty() {
             return Ok(());
         }
@@ -1481,14 +1497,18 @@ impl ClientInner {
         // Re-check under the write lock so a concurrent link-loss/close cannot
         // slip between the check and the write.
         self.require_running_mtu()?;
-        self.write_frames_raw(frames)
+        self.write_frames_raw(frames, flush_at_end)
             .map_err(|err| self.map_transport_error(err))
     }
 
-    /// Encode and write frames in coalesced batches, then flush. The caller
-    /// must hold `write_lock`. Used by both the handshake (single HELLO /
-    /// HELLO_REPLY frames) and the running session.
-    fn write_frames_raw(&self, frames: &[Frame]) -> Result<(), TransportError> {
+    /// Encode and write frames in coalesced batches, optionally flushing at the
+    /// end. The caller must hold `write_lock`. Used by both the handshake
+    /// (single HELLO / HELLO_REPLY frames) and the running session.
+    fn write_frames_raw(
+        &self,
+        frames: &[Frame],
+        flush_at_end: bool,
+    ) -> Result<(), TransportError> {
         if frames.is_empty() {
             return Ok(());
         }
@@ -1507,11 +1527,25 @@ impl ClientInner {
         if !batch.is_empty() {
             self.write_batch(&mut batch)?;
         }
-        self.io.flush()?;
+        if flush_at_end {
+            self.io.flush()?;
+        }
         self.stats
             .frames_written
             .fetch_add(frames.len() as u64, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Flush bytes left queued by prior deferred data sends.
+    ///
+    /// Commands and ordinary [`ClientInner::send_data`] calls already flush;
+    /// this is used at the end of a multi-call image transfer so intermediate
+    /// calls can keep the USB/serial driver busy without waiting for the wire
+    /// after every frame batch.
+    fn flush_transport(&self) -> Result<(), SmuxError> {
+        let _guard = self.lock_write();
+        self.require_running_mtu()?;
+        self.io.flush().map_err(|err| self.map_transport_error(err))
     }
 
     fn write_batch(&self, batch: &mut Vec<u8>) -> Result<(), TransportError> {
@@ -1549,7 +1583,7 @@ impl ClientInner {
     /// Write handshake SMUX frames (HELLO / HELLO_REPLY) atomically.
     fn write_handshake_frames(&self, frames: &[Frame]) -> Result<(), TransportError> {
         let _guard = self.lock_write();
-        self.write_frames_raw(frames)
+        self.write_frames_raw(frames, true)
     }
 
     fn map_transport_error(&self, err: TransportError) -> SmuxError {
@@ -1980,6 +2014,26 @@ impl SmuxConnection {
         self.inner.send_data(data).map_err(|err| err.to_string())
     }
 
+    /// Send image data without waiting for the transport to drain at the end.
+    ///
+    /// Frames are still written to the serial driver in coalesced batches, but
+    /// the physical transport is allowed to overlap those writes with later
+    /// batches. Call [`SmuxConnection::flush_transport`] once when the complete
+    /// fastboot data transaction has been submitted.
+    pub fn send_data_deferred(&self, data: &[u8]) -> Result<(), String> {
+        self.inner
+            .send_data_deferred(data)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Wait until bytes previously submitted by a deferred data send have
+    /// drained from the transport. Safe to call when nothing is buffered.
+    pub fn flush_transport(&self) -> Result<(), String> {
+        self.inner
+            .flush_transport()
+            .map_err(|err| err.to_string())
+    }
+
     /// Send an arbitrary SMUX frame (e.g. a heartbeat or a custom control
     /// frame) while RUNNING.
     pub fn send_frame(&self, frame: Frame) -> Result<(), String> {
@@ -2220,6 +2274,26 @@ impl Link for SmuxLink {
             return Err("link closed".to_string());
         }
         self.conn.send_data(data)
+    }
+
+    fn send_data_deferred(&mut self, data: &[u8]) -> Result<(), String> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err("stopped".to_string());
+        }
+        if self.closed_reported {
+            return Err("link closed".to_string());
+        }
+        self.conn.send_data_deferred(data)
+    }
+
+    fn flush_data(&mut self) -> Result<(), String> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err("stopped".to_string());
+        }
+        if self.closed_reported {
+            return Err("link closed".to_string());
+        }
+        self.conn.flush_transport()
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<LinkEvent>, String> {

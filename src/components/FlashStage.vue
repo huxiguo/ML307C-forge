@@ -3,7 +3,7 @@ import { computed } from "vue";
 import AppIcon from "./AppIcon.vue";
 import DeviceCard from "./DeviceCard.vue";
 import { STEPS } from "../lib/constants";
-import { formatDuration, formatPercent, formatWeight } from "../lib/format";
+import { formatDuration } from "../lib/format";
 import type { Device, PackagePreview, Phase } from "../lib/types";
 
 const props = defineProps<{
@@ -11,9 +11,7 @@ const props = defineProps<{
   phase: Phase;
   engineLoaded: boolean;
   devices: Device[];
-  selectedSteps: number;
   selectedWeight: number;
-  progress: number;
   elapsedMs: number;
   autoEnable: boolean;
   productionMode: boolean;
@@ -134,11 +132,6 @@ const stepIndex = computed(() => {
 
 const allDone = computed(() => props.phase === "success");
 
-const percentLabel = computed(() => {
-  const value = props.progress;
-  return value > 0 && value < 10 ? formatPercent(value, 1) : formatPercent(value, 0);
-});
-
 const showTimer = computed(
   () =>
     props.elapsedMs > 0 &&
@@ -251,31 +244,6 @@ const canEnableManually = computed(() => !props.autoEnable);
         <span v-if="index < STEPS.length - 1" class="step-line" />
       </li>
     </ol>
-
-    <div class="progress-block">
-      <div class="progress-top">
-        <span class="progress-label"><AppIcon name="activity" :size="13" /> 全局进度</span>
-        <span class="progress-value mono" :class="{ glow: busy }">{{ percentLabel }}</span>
-      </div>
-      <div class="progress-track" :class="{ active: busy, done: phase === 'success' }">
-        <div class="progress-fill" :style="{ width: `${progress}%` }">
-          <span v-if="busy" class="progress-sheen" />
-        </div>
-      </div>
-      <div class="progress-meta">
-        <span class="meta-pill">
-          <AppIcon name="layers" :size="12" /> 已选 {{ selectedSteps }} 步
-          <i>·</i> 权重 {{ formatWeight(selectedWeight) }}
-        </span>
-        <span class="meta-pill" v-if="devices.length">
-          <AppIcon name="usb" :size="12" /> {{ devices.length }} 台设备
-        </span>
-        <span class="meta-pill muted" v-else>
-          <AppIcon name="plug" :size="12" />
-          {{ preview ? "等待设备接入" : "选择固件包开始" }}
-        </span>
-      </div>
-    </div>
 
     <div class="stage-alert" v-if="phase === 'error' && errorMessage">
       <AppIcon name="alert-triangle" :size="15" />

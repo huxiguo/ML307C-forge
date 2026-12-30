@@ -179,7 +179,6 @@ export interface ToastItem {
 /** 供截图/调试脚本读取的只读快照（仅浏览器 mock 模式挂载）。 */
 export interface DemoDebugState {
   phase: Phase;
-  progress: number;
   devices: number;
   logs: number;
 }

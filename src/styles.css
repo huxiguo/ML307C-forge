@@ -1952,8 +1952,8 @@ button {
   z-index: 1;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  margin-top: auto;
+  gap: 8px;
+  margin-top: 2px;
 }
 
 .devices-head {
@@ -1966,7 +1966,7 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 9px;
+  font-size: 10px;
   letter-spacing: 0.12em;
   color: var(--text-3);
   text-transform: uppercase;
@@ -1984,16 +1984,21 @@ button {
 }
 
 .devices-hint {
-  font-size: 8.5px;
+  font-size: 9.5px;
   color: rgba(100, 116, 139, 0.8);
 }
 
 .device-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  max-height: 112px;
-  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
+  gap: 9px;
+  max-height: clamp(190px, 34vh, 360px);
+  padding: 2px 5px 4px 2px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
 }
 
 .device-empty {
@@ -2058,14 +2063,26 @@ button {
 
 .device-card {
   position: relative;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 11px 7px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 11px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.012));
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 11px;
+  min-height: 94px;
+  padding: 11px 12px 10px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  border-radius: 13px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.052), rgba(255, 255, 255, 0.018)),
+    rgba(8, 12, 18, 0.32);
   overflow: hidden;
+  transition:
+    border-color 0.2s ease,
+    background 0.2s ease,
+    transform 0.2s ease;
+}
+
+.device-card:hover {
+  border-color: rgba(255, 255, 255, 0.14);
 }
 
 .device-card.running {
@@ -2108,12 +2125,12 @@ button {
   position: relative;
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  flex: 0 0 auto;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.035);
+  width: 36px;
+  height: 36px;
+  margin-top: 1px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
   color: var(--text-2);
 }
 
@@ -2138,23 +2155,24 @@ button {
 }
 
 .device-main {
-  flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 8px;
 }
 
 .device-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  min-width: 0;
+  padding-right: 2px;
 }
 
 .device-path {
-  font-size: 12.5px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
+  font-size: 14px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
   color: var(--text);
 }
 
@@ -2174,7 +2192,7 @@ button {
   padding: 1px 6px;
   border: 1px solid transparent;
   border-radius: 999px;
-  font-size: 8.5px;
+  font-size: 9px;
   letter-spacing: 0.06em;
   white-space: nowrap;
 }
@@ -2232,11 +2250,19 @@ button {
   color: var(--success);
 }
 
+.device-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .device-bar {
-  height: 4px;
+  flex: 1;
+  height: 6px;
   overflow: hidden;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.075);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.34);
 }
 
 .device-bar-fill {
@@ -2253,26 +2279,41 @@ button {
 .device-meta {
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-size: 8.5px;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 9px;
   color: var(--text-3);
 }
 
 .device-percent {
-  font-size: 9.5px;
-  color: var(--text-2);
+  flex: 0 0 auto;
+  min-width: 46px;
+  font-size: 12px;
+  font-weight: 650;
+  text-align: right;
+  color: var(--text);
 }
 
 .device-weight {
+  flex: 0 0 auto;
   color: rgba(100, 116, 139, 0.9);
 }
 
 .device-location {
-  margin-left: auto;
-  max-width: 190px;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.device-action {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  padding-top: 1px;
 }
 
 .device-live {

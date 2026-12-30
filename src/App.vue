@@ -33,7 +33,6 @@ const {
   selectedSteps,
   selectedWeightValue,
   selectedBytes,
-  progress,
   dismissToast,
   handleClearLogs,
   handleExportLog,
@@ -118,9 +117,7 @@ if (import.meta.env.DEV) {
           :phase="phase"
           :engine-loaded="engineReady"
           :devices="devices"
-          :selected-steps="selectedSteps"
           :selected-weight="selectedWeightValue"
-          :progress="progress"
           :elapsed-ms="elapsedMs"
           :auto-enable="options.usbAutoEnable"
           :production-mode="options.productionMode"

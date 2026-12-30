@@ -24,14 +24,13 @@
 //!    - 放不下时：`file_len += 12`；若本 chunk 还没有块，或 `budget - file_len > budget/8`，
 //!      就在 `budget - file_len` 处（向下对齐到 4096）拆分当前块；否则停在当前块之前
 //!      （AOSP 的 1/8 规则：让非末尾 chunk 尽量 ≥ 7/8 上限）。
-//! 3. **序列化**（`sparse_file_write` / `sparse_count_chunks` / `write_all_blocks`，
-//!    `crc=false`）：
-//!    - 每个 chunk 都是独立 sparse 文件：28 字节文件头 + 前导 DONT_CARE + 本 chunk
+//! 3. **厂商扩展序列化**（从官方 `libaboot.so` 的 sparse 写入函数还原）：
+//!    - 每个 chunk 都是独立 sparse 文件：32 字节文件头 + 前导 DONT_CARE + 本 chunk
 //!      拥有的 RAW/FILL 块 + 末尾 DONT_CARE（补到 `total_blks`）。
 //!    - 文件头 `total_blks = ceil(镜像长度 / 4096)`（镜像长度向上对齐到块边界），
-//!      `total_chunks` = 实际写出的 chunk 头数量，`image_checksum = 0`。
-//!    - RAW 的 `chunk_sz`/`total_sz` 按块对齐（末尾残块补零到 4096）；FILL 载荷为
-//!      4 字节 LE fill 值；DONT_CARE 无载荷。
+//!      `total_chunks` 包含末尾 CRC32 尾块，`image_checksum = 0`。
+//!    - RAW/DONT_CARE 头 16 字节，FILL 块 24 字节；末尾追加 20 字节 `0xCAC4`
+//!      CRC32 尾块，CRC 覆盖本 chunk 实际拥有的逻辑 RAW/FILL 块。
 //!
 //! # 与 AOSP / 厂商实现的差异（均为边界情形，正常镜像行为完全一致）
 //!
@@ -46,7 +45,7 @@
 //!   AOSP 的 `move_chunks_up_to_len` 仍返回非空指针，`sparse_file_resparse` 会多产出一个
 //!   只含整段 DONT_CARE 的 chunk；这里在最后一块时不再多产出空 chunk。
 //!    （`max_download_size` 与镜像尺寸正常时不会触发。）
-//! - 不写 CRC32 chunk（AOSP 调用方 `crc=false`），`image_checksum` 恒为 0。
+//! - CRC32 使用标准 IEEE 多项式，写入厂商 `0xCAC4` 尾块；文件头 checksum 恒为 0。
 //!
 //! # 调用方（引擎）用法
 //!
@@ -79,15 +78,25 @@ pub const CHUNK_RAW: u16 = 0xCAC1;
 pub const CHUNK_FILL: u16 = 0xCAC2;
 /// DONT_CARE chunk 类型：无载荷，设备跳过对应块（本模块不写 DONT_CARE 数据块）。
 pub const CHUNK_DONT_CARE: u16 = 0xCAC3;
+/// 厂商 CRC32 尾块：RAW/FILL 完成后写入，头部 16 字节 + 4 字节 CRC。
+pub const CHUNK_CRC32: u16 = 0xCAC4;
 
-/// sparse 文件头固定长度（字节）。
-pub const SPARSE_HEADER_SIZE: usize = 28;
-/// chunk 头固定长度（字节）。
-pub const CHUNK_HEADER_SIZE: usize = 12;
+/// 厂商 sparse 文件头固定长度（字节）：28 字节标准字段 + 4 字节零填充。
+pub const SPARSE_HEADER_SIZE: usize = 32;
+/// 厂商 RAW/DONT_CARE chunk 头固定长度（字节）：12 字节标准字段 + 4 字节零填充。
+pub const CHUNK_HEADER_SIZE: usize = 16;
+/// 厂商 FILL chunk 总头长度：16 字节头 + 4 字节填充值 + 4 字节尾部零填充。
+pub const FILL_CHUNK_SIZE: usize = 24;
+/// 厂商 CRC32 尾块总长度：16 字节头 + 4 字节 CRC。
+pub const CRC_CHUNK_SIZE: usize = 20;
+
+/// resparse 计数使用 AOSP 的 12 字节 gap 头估值；厂商实际写出的头更大，
+/// 但预算公式仍沿用官方实现的 `max_len - 56`。
+const RESPARSE_GAP_HEADER_SIZE: usize = CHUNK_HEADER_SIZE;
 
 /// resparse 预算开销（字节）：`sizeof(sparse_header_t) + 2 * sizeof(chunk_header_t) + 4`
 /// = 28 + 12 + 12 + 4 = 56（AOSP `move_chunks_up_to_len` 的 `overhead`）。
-pub const RESPARSE_OVERHEAD: usize = SPARSE_HEADER_SIZE + 2 * CHUNK_HEADER_SIZE + 4;
+pub const RESPARSE_OVERHEAD: usize = 56;
 
 /// resparse 单块上限：`min(max_download_size, 1 GiB)`（厂商 `FUN_001571d0` 与
 /// AOSP fastboot `RESPARSE_LIMIT` 均为 `0x40000000`）。
@@ -129,8 +138,8 @@ enum BlockKind {
 /// - `image`：原始镜像字节（`flash` 命令对应的镜像文件内容）。
 /// - `max_download_size`：设备 `getvar:max-download-size` 返回的字节数；必须
 ///   `> 0x1067 (4199)`，否则返回 [`ERR_TOO_SMALL`]（与厂商行为一致）。
-/// - 返回 `Ok(chunks)`：至少 1 个 chunk。空镜像返回 1 个仅含 28 字节文件头的 sparse
-///   文件（`total_blks = 0, total_chunks = 0`），与 AOSP `sparse_file_resparse` 一致。
+/// - 返回 `Ok(chunks)`：至少 1 个 chunk。空镜像返回 32 字节厂商文件头 + 20 字节
+///   CRC32 尾块的 sparse 文件（`total_blks = 0, total_chunks = 1`）。
 ///
 /// 每个 `chunks[i]` 都是**完整独立**的 sparse 文件，覆盖整张对齐后的镜像：
 /// 第 i 个 chunk 只写它拥有的块，其余块用 DONT_CARE 表示。调用方按顺序把
@@ -184,7 +193,7 @@ pub fn build_sparse_chunks_from_path(
     build_sparse_chunks(&image, max_download_size)
 }
 
-/// 不切块，直接把整张原始镜像编码为单个 Android sparse 文件（`crc=false`）。
+/// 不切块，直接把整张原始镜像编码为单个厂商 sparse 文件。
 ///
 /// 等价于 AOSP `sparse_file_import_auto` + `sparse_file_write` 的单文件结果，
 /// 也等于镜像能完整放入任一 chunk 上限时 [`build_sparse_chunks`] 返回的唯一 chunk。
@@ -282,7 +291,7 @@ fn block_end(bb: &BackedBlock) -> u64 {
 /// RAW = 12 + ALIGN(len, 4096)；FILL = 12 + 4。
 fn chunk_payload_size(bb: &BackedBlock) -> usize {
     match bb.kind {
-        BlockKind::Fill { .. } => CHUNK_HEADER_SIZE + 4,
+        BlockKind::Fill { .. } => FILL_CHUNK_SIZE,
         BlockKind::Raw { .. } => CHUNK_HEADER_SIZE + align_up(bb.len, BLOCK_SIZE),
     }
 }
@@ -335,7 +344,7 @@ fn resparse(
 
     if remaining.is_empty() {
         // AOSP sparse_file_new(4096, 0) + resparse：仍产出 1 个 sparse 文件，
-        // 只有 28 字节文件头（total_blks = 0，total_chunks = 0）。
+        // 随后序列化器仍会写厂商文件头与 CRC32 尾块。
         return Ok(vec![serialize_sparse_file(image, &[], total_blks)?]);
     }
 
@@ -350,13 +359,13 @@ fn resparse(
             // 与 AOSP 相同：块前若有 gap，先计入 12 字节 skip 头。
             let mut count: i64 = 0;
             if bb.block > last_block {
-                count += CHUNK_HEADER_SIZE as i64;
+                count += RESPARSE_GAP_HEADER_SIZE as i64;
             }
             count += chunk_payload_size(&bb) as i64;
 
             if file_len + count > budget {
                 // AOSP：先加 12 字节（本 chunk 末尾的 DONT_CARE 头），再判断是否拆分。
-                file_len += CHUNK_HEADER_SIZE as i64;
+                file_len += RESPARSE_GAP_HEADER_SIZE as i64;
                 // 1/8 规则：本 chunk 尚无块，或剩余预算 > budget/8 时拆分当前块；
                 // 否则停在当前块之前（保证非末尾 chunk 至少占 ~7/8 上限）。
                 let split_allowed = chunk.is_empty() || (budget - file_len > budget / 8);
@@ -402,8 +411,24 @@ fn resparse(
             return Err(ERR_TOO_SMALL.to_string());
         }
 
-        let bytes = serialize_sparse_file(image, &chunk, total_blks)?;
-        debug_assert!(bytes.len() <= max_len as usize);
+        // AOSP 的预算只预留固定 56 字节；厂商扩展头更大，边缘情况下最后
+        // 一个已接收的块加上 CRC/前后 DONT_CARE 后可能刚好超出上限。把最后
+        // 一个块退回 remaining 再序列化，保证实际 download 长度绝不越界。
+        let bytes = loop {
+            let bytes = serialize_sparse_file(image, &chunk, total_blks)?;
+            if bytes.len() <= max_len as usize {
+                break bytes;
+            }
+            let Some(last) = chunk.pop() else {
+                return Err(ERR_TOO_SMALL.to_string());
+            };
+            remaining.push_front(last);
+            if chunk.is_empty() {
+                return Err(format!(
+                    "target max download size {max_len} cannot hold one vendor sparse block"
+                ));
+            }
+        };
         chunks.push(bytes);
     }
 
@@ -450,20 +475,29 @@ fn serialize_sparse_file(
     if last_block < total_blks {
         total_chunks += 1;
     }
-    let total_chunks_u32 = u32::try_from(total_chunks)
+    // 厂商输出总是在末尾追加一个 CRC32 chunk，并把它计入文件头的 total_chunks。
+    let total_chunks_u32 = u32::try_from(total_chunks + 1)
         .map_err(|_| format!("too many sparse chunks for u32: {total_chunks}"))?;
 
     let mut out = Vec::new();
     write_sparse_header(&mut out, total_blks_u32, total_chunks_u32);
+    let mut crc = crc32fast::Hasher::new();
+    let zero_block = [0u8; BLOCK_SIZE];
 
-    // 第二遍：写 chunk 数据（AOSP write_all_blocks，crc=false）。
+    // 第二遍：按厂商扩展头写 chunk 数据并累计逻辑镜像数据的 CRC32。
     last_block = 0;
     for bb in blocks {
         if bb.block > last_block {
             write_skip_chunk(&mut out, bb.block - last_block)?;
         }
         match bb.kind {
-            BlockKind::Fill { value } => write_fill_chunk(&mut out, bb.len, value)?,
+            BlockKind::Fill { value } => {
+                let word = value.to_le_bytes();
+                for _ in 0..align_up(bb.len, BLOCK_SIZE) / 4 {
+                    crc.update(&word);
+                }
+                write_fill_chunk(&mut out, bb.len, value)?;
+            }
             BlockKind::Raw { offset } => {
                 let payload = image.get(offset..offset + bb.len).ok_or_else(|| {
                     format!(
@@ -472,6 +506,11 @@ fn serialize_sparse_file(
                         image.len()
                     )
                 })?;
+                crc.update(payload);
+                let zero_len = align_up(payload.len(), BLOCK_SIZE) - payload.len();
+                if zero_len > 0 {
+                    crc.update(&zero_block[..zero_len]);
+                }
                 write_raw_chunk(&mut out, payload)?;
             }
         }
@@ -480,15 +519,15 @@ fn serialize_sparse_file(
     if last_block < total_blks {
         write_skip_chunk(&mut out, total_blks - last_block)?;
     }
+    write_crc32_chunk(&mut out, crc.finalize());
 
     Ok(out)
 }
 
-/// 写 28 字节 sparse 文件头（小端）：
-/// magic, major=1, minor=0, file_hdr_sz=28, chunk_hdr_sz=12, blk_sz=4096,
-/// total_blks, total_chunks, image_checksum=0。
+/// 写厂商 32 字节 sparse 文件头（小端）：前 28 字节为 Android 标准字段
+/// （`file_hdr_sz=32`, `chunk_hdr_sz=16`），末尾追加 4 字节零填充。
 fn write_sparse_header(out: &mut Vec<u8>, total_blks: u32, total_chunks: u32) {
-    debug_assert_eq!(SPARSE_HEADER_SIZE, 28);
+    debug_assert_eq!(SPARSE_HEADER_SIZE, 32);
     out.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes()); // major_version
     out.extend_from_slice(&0u16.to_le_bytes()); // minor_version
@@ -497,20 +536,22 @@ fn write_sparse_header(out: &mut Vec<u8>, total_blks: u32, total_chunks: u32) {
     out.extend_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
     out.extend_from_slice(&total_blks.to_le_bytes());
     out.extend_from_slice(&total_chunks.to_le_bytes());
-    // image_checksum：AOSP 调用方 crc=false，且即使 use_crc 时该字段也保持 0。
+    // image_checksum 保持 0；真实 CRC32 位于文件末尾 CHUNK_CRC32。
     out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // vendor header padding
 }
 
-/// 写 12 字节 chunk 头：type, reserved1=0, chunk_sz（块数）, total_sz（含头字节数）。
+/// 写厂商 16 字节 chunk 头：前 12 字节为标准字段，末尾 4 字节零填充。
 fn write_chunk_header(out: &mut Vec<u8>, chunk_type: u16, chunk_sz: u32, total_sz: u32) {
-    debug_assert_eq!(CHUNK_HEADER_SIZE, 12);
+    debug_assert_eq!(CHUNK_HEADER_SIZE, 16);
     out.extend_from_slice(&chunk_type.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // reserved1
     out.extend_from_slice(&chunk_sz.to_le_bytes());
     out.extend_from_slice(&total_sz.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // vendor chunk header padding
 }
 
-/// 写 DONT_CARE chunk（`write_sparse_skip_chunk`）：仅 12 字节头，无载荷。
+/// 写 DONT_CARE chunk：16 字节头，无载荷。
 /// `blocks` 必须 > 0（AOSP 只在 gap/pad 非零时调用）。
 fn write_skip_chunk(out: &mut Vec<u8>, blocks: u64) -> Result<(), String> {
     debug_assert!(blocks > 0);
@@ -522,21 +563,22 @@ fn write_skip_chunk(out: &mut Vec<u8>, blocks: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// 写 FILL chunk（`write_sparse_fill_chunk`）：12 字节头 + 4 字节 LE fill 值。
+/// 写 FILL chunk：16 字节头 + 4 字节 LE fill 值 + 4 字节尾填充。
 /// 长度按块向上取整（FILL 块长度本就是 4096 的倍数，取整与 AOSP 行为一致）。
 fn write_fill_chunk(out: &mut Vec<u8>, len: usize, value: u32) -> Result<(), String> {
     let rnd_up_len = align_up(len, BLOCK_SIZE);
     let blocks = (rnd_up_len / BLOCK_SIZE) as u64;
     let blocks_u32 = u32::try_from(blocks)
         .map_err(|_| format!("fill chunk too large: {blocks} blocks do not fit in u32"))?;
-    let total_sz = u32::try_from(CHUNK_HEADER_SIZE + 4)
+    let total_sz = u32::try_from(FILL_CHUNK_SIZE)
         .map_err(|_| "fill chunk size does not fit in u32".to_string())?;
     write_chunk_header(out, CHUNK_FILL, blocks_u32, total_sz);
     out.extend_from_slice(&value.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
     Ok(())
 }
 
-/// 写 RAW chunk（`write_sparse_data_chunk`）：12 字节头 + 原始数据 + 末尾补零到块边界。
+/// 写 RAW chunk：16 字节头 + 原始数据 + 末尾补零到块边界。
 /// `payload.len()` 可小于块大小（镜像末尾残块），AOSP 用 `zero_buf` 补零到 4096。
 fn write_raw_chunk(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), String> {
     let rnd_up_len = align_up(payload.len(), BLOCK_SIZE);
@@ -556,6 +598,16 @@ fn write_raw_chunk(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), String> {
         out.resize(out.len() + zero_len, 0u8);
     }
     Ok(())
+}
+
+/// 写厂商 CRC32 尾块：type/reserved=0/total_sz=20/header padding/CRC32。
+fn write_crc32_chunk(out: &mut Vec<u8>, crc32: u32) {
+    debug_assert_eq!(CRC_CHUNK_SIZE, 20);
+    out.extend_from_slice(&(CHUNK_CRC32 as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(CRC_CHUNK_SIZE as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&crc32.to_le_bytes());
 }
 
 // ---------------------------------------------------------------------------

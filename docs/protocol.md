@@ -74,8 +74,10 @@ Host                          Device
 主机侧发送：
 
 - 命令：每条命令一个 type 3 帧（命令长度必须 ≤ 协商 MTU）。
-- 数据：fastboot 层以 1024 字节为块调用 `download`，SMUX 层再按协商 MTU 切帧
-  （典型 MTU 2000 → 单帧 1024；MTU 1024 → 单帧 1024；更小 MTU 会继续切分）。
+- 数据：fastboot 层保持厂商的 1024 字节提交粒度；SMUX 层按协商 MTU 切帧
+  （MTU ≥ 1024 时每块一个 1024 字节帧；更小 MTU 会继续切分）。每块只做普通串口写，
+  不等待物理线缆排空；每块之间非阻塞消费设备 `PROG`/`INFO`，整个
+  `download:<size>` 结束后只 flush 一次。
 - 上层读取到的 type 0 → 日志（`#=> <text>`），type 3 → 响应行，type 4 → 上传数据。
 
 ## 3. 类 Fastboot 命令协议
@@ -243,21 +245,21 @@ ZIP 根目录：
 
 镜像在 `flash` 前总是转换为 sparse 并按设备 `max-download-size` 切块：
 
-- 块大小 4096 字节；文件头 28 字节：magic `0xED26FF3A`、major 1、minor 0、
-  file_hdr_sz 28、chunk_hdr_sz 12、blk_sz 4096、total_blks、total_chunks、
-  image_checksum 0。
+- 块大小 4096 字节；厂商文件头 32 字节：magic `0xED26FF3A`、major 1、minor 0、
+  file_hdr_sz 32、chunk_hdr_sz 16、blk_sz 4096、total_blks、total_chunks（含 CRC 尾块）、
+  image_checksum 0，随后 4 字节零填充。
 - 块编码：完整 4096 块内 1024 个 LE u32 全相同 → FILL（`0xCAC2`，4 字节值），
   否则 RAW（`0xCAC1`，原始字节）；末尾残块 RAW 并补零到 4096。相邻同值 FILL / 相邻
   RAW 合并。全零块编码为 FILL(0)，不编码为 DONT_CARE。
-- Resparse：`max_len = min(max_download_size, 1 GiB)`；预算 `max_len - 56`
-  （28 文件头 + 12 末尾 DONT_CARE + 12 临时 chunk 头 + 4 CRC 占位）；每块另计 12 字节
-  chunk 头（跨 chunk 时）。从后向前装入块；放不下时应用 AOSP 的 1/8 规则决定拆分当前块
-  还是停在块边界。
-- 每个输出 chunk 是独立 sparse 文件：28 字节头 + 前导 DONT_CARE（非首块）+ 拥有的
-  RAW/FILL 块 + 末尾 DONT_CARE（补到 `total_blks`）。`total_blks = ceil(len/4096)`；
-  `total_chunks` 为实际写出 chunk 头数。
+- 厂商 chunk 头 16 字节（标准 12 字节字段 + 4 字节零填充）。RAW 体为 payload 并补零；
+  DONT_CARE 总长 16；FILL 总长 24（16 字节头 + 4 字节值 + 4 字节尾填充）。
+- 每个输出 chunk 是独立 sparse 文件：32 字节头 + 前导 DONT_CARE（非首块）+ 拥有的
+  RAW/FILL 块 + 末尾 DONT_CARE（补到 `total_blks`）+ `0xCAC4` CRC32 尾块（20 字节）。
+  `total_blks = ceil(len/4096)`；CRC 覆盖该 chunk 实际拥有的 RAW/FILL 逻辑块。
+- Resparse：`max_len = min(max_download_size, 1 GiB)`；预算沿用厂商 `max_len - 56`，
+  按厂商实际 RAW/FILL 长度计数并应用 1/8 规则；若扩展头使边缘 chunk 恰超上限，则退回
+  最后一个块重新序列化，保证最终长度不越界。
 - 最小 `max-download-size`：≤ `0x1067`（4199）报错（与厂商文案一致）。
-- 不写 CRC chunk，`image_checksum=0`。
 
 测试：`src-tauri/tests/sparse_build.rs`（16 个用例，含真实镜像与旧包 trace 对齐）。
 
@@ -278,10 +280,15 @@ ZIP 根目录：
 - 设备 `status`：`ONLINE` → `CONNECTING` → `RUNNING` → `SUCCEEDED` / `FAILED` / `OFFLINE`。
 - `locationInfo`：USB 物理位置（如 `Port_#0003.Hub_#0006`）或 USB 序列号/COM 名，
   作为 UI 合并设备事件的稳定 id；`get_trainings` 用它保存端口顺序。
-- 设备发现：每 300 ms 枚举串口；新端口发 `DEVICE_NEW`（`order=0`），移除时发 `OFFLINE`。
+- 设备发现：每 300 ms 枚举串口，但枚举结果只作为候选。ASR USB BootROM 描述符直接准入；
+  ASR 运行模式口仅在开启 AT 回退时准入；普通 COM/CH340/UART 仅在 `usbOnly=false` 时
+  执行真实 SMUX 握手，成功后才发 `DEVICE_NEW`（`order=0`）。无关串口不会创建设备条目。
+  已准入设备移除时发 `OFFLINE`。
 - 自动启用（`usbAutoEnable`）：
-  - `usbOnly=true`：仅自动启用 USB BootROM 口；若开启 `atFallback`，也自动触发 AT 回退口。
-  - `usbOnly=false`：非 AT 端口（UART/USB 串口适配器）也可自动启用；AT 口需 `atFallback`。
+  - `usbOnly=true`：仅自动启用通过 USB 身份识别的 ASR BootROM 口；若开启 `atFallback`，
+    也自动触发已识别的 ASR AT 回退口。无关 USB 串口不会进入设备列表。
+  - `usbOnly=false`：未知 UART/USB 串口先进行 SMUX 握手探测，只有协议匹配的端口才会
+    准入并自动启用；AT 口仍需 `atFallback`。
   - `enableOnce=true`：同一次运行中相同 `locationInfo` 只自动启用一次。
 - 手动启用：`enable_device(path)`；`usbOnly=true` 时拒绝非 USB 端口；AT 口未开 `atFallback` 时给出指引错误。
 - 启用顺序：按启用先后分配 `order = 1,2,...`（`DEVICE_NEW` 时为 0）。
