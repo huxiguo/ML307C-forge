@@ -44,7 +44,7 @@ export function useForge() {
   /* ------------------------------ 状态 ------------------------------ */
 
   const phase = ref<Phase>("idle");
-  const engine = ref<EngineStatus>({ loaded: false, dllPath: null, error: null });
+  const engine = ref<EngineStatus>({ loaded: false, enginePath: null, error: null });
   const engineChecked = ref(false);
   const driver = ref<DriverInfo | null>(null);
   const preview = ref<PackagePreview | null>(null);
@@ -248,7 +248,12 @@ export function useForge() {
           /all finished/i.test(event.message) &&
           ["starting", "waiting-device", "flashing"].includes(phase.value)
         ) {
-          completeRun();
+          // Multi-device: only finish early when every device has already
+          // reported SUCCEEDED (otherwise wait for the device-change events).
+          const allDone =
+            devices.value.length > 0 &&
+            devices.value.every((device) => device.status.toUpperCase() === "SUCCEEDED");
+          if (allDone || devices.value.length <= 1) completeRun();
         }
         break;
       }
@@ -290,6 +295,22 @@ export function useForge() {
             (device) => device.status.toUpperCase() === "SUCCEEDED",
           );
           if (allSucceeded) completeRun();
+        }
+        // Mixed success/failure: once no device is still pending, surface the
+        // failure instead of leaving the run stuck in the flashing phase.
+        const statuses = devices.value.map((device) => device.status.toUpperCase());
+        const anyPending = statuses.some(
+          (value) => value === "ONLINE" || value === "CONNECTING" || value === "RUNNING",
+        );
+        if (
+          !anyPending &&
+          statuses.some((value) => value.startsWith("FAILED") || value === "OFFLINE") &&
+          ["starting", "waiting-device", "flashing"].includes(phase.value)
+        ) {
+          errorMessage.value = "设备烧录失败或已断开，请查看日志";
+          pushToast("error", "设备烧录失败", errorMessage.value);
+          phase.value = "error";
+          stopElapsedTimer();
         }
         break;
       }
@@ -388,7 +409,7 @@ export function useForge() {
       return;
     }
     if (!engine.value.loaded) {
-      pushToast("error", "引擎未加载", engine.value.error ?? "请确认 aboot.dll 可用");
+      pushToast("error", "引擎未加载", engine.value.error ?? "请确认内置烧录引擎可用");
       return;
     }
     devices.value = [];
@@ -490,10 +511,10 @@ export function useForge() {
       engine.value = await bridge.engineStatus();
       engineChecked.value = true;
       if (report && !engine.value.loaded) {
-        pushToast("error", "引擎未加载", engine.value.error ?? "未找到 aboot.dll");
+        pushToast("error", "引擎未加载", engine.value.error ?? "内置烧录引擎未启动");
       }
     } catch (error) {
-      engine.value = { loaded: false, dllPath: null, error: toErrorMessage(error) };
+      engine.value = { loaded: false, enginePath: null, error: toErrorMessage(error) };
       engineChecked.value = true;
     }
   }

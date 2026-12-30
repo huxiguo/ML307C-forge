@@ -107,7 +107,7 @@ function normalizeEngineStatus(raw: unknown): EngineStatus {
   const item = asRecord(raw);
   return {
     loaded: item.loaded === true,
-    dllPath: typeof item.dllPath === "string" ? item.dllPath : null,
+    enginePath: typeof item.enginePath === "string" ? item.enginePath : null,
     error: typeof item.error === "string" && item.error ? item.error : null,
   };
 }
@@ -238,7 +238,7 @@ export const bridge = {
   async engineStatus(): Promise<EngineStatus> {
     if (isMockMode) {
       const status = mockEngine.status();
-      return { loaded: status.loaded, dllPath: status.dllPath, error: status.error };
+      return { loaded: status.loaded, enginePath: status.enginePath, error: status.error };
     }
     return normalizeEngineStatus(await invoke("engine_status"));
   },
@@ -401,4 +401,3 @@ export const bridge = {
 if (import.meta.env.DEV) {
   (window as Window & { __gb05Bridge?: typeof bridge }).__gb05Bridge = bridge;
 }
-

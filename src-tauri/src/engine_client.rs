@@ -1,8 +1,8 @@
 //! 引擎宿主进程客户端。
 //!
-//! 主进程不直接加载 `aboot.dll`（见 [`crate::engine_host`] 的说明），而是启动
-//! 一个 `gb05-forge.exe --engine-host` 子进程，通过 stdin/stdout 的 JSON Lines
-//! 协议通信：
+//! 引擎原生实现位于 `engine` 模块（不再加载 `aboot.dll`）。主进程通过启动
+//! 一个 `gb05-forge.exe --engine-host` 子进程，经 stdin/stdout 的 JSON Lines
+//! 协议与引擎通信（隔离设备线程，异常不会影响 WebView2 UI）：
 //! - 子进程把引擎回调事件以 `{"type":"event","data":...}` 推给本客户端；
 //! - 本客户端把命令（open_package / start_download / ...）发给子进程并等待响应。
 //!
@@ -40,7 +40,7 @@ struct HostClient {
 
 #[derive(Default)]
 struct ClientState {
-    dll_path: Option<String>,
+    engine_path: Option<String>,
     error: Option<String>,
     loaded: bool,
 }
@@ -56,7 +56,7 @@ static PENDING: Mutex<Option<HashMap<u64, Sender<HostResponse>>>> = Mutex::new(N
 static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
 static EXIT_LISTENER: Mutex<Option<ExitListener>> = Mutex::new(None);
 static STATE: Mutex<ClientState> = Mutex::new(ClientState {
-    dll_path: None,
+    engine_path: None,
     error: None,
     loaded: false,
 });
@@ -70,11 +70,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn set_state(loaded: bool, dll_path: Option<String>, error: Option<String>) {
+fn set_state(loaded: bool, engine_path: Option<String>, error: Option<String>) {
     let mut state = lock(&STATE);
     state.loaded = loaded;
-    if dll_path.is_some() {
-        state.dll_path = dll_path;
+    if engine_path.is_some() {
+        state.engine_path = engine_path;
     }
     state.error = error;
 }
@@ -101,7 +101,7 @@ pub fn status() -> EngineStatus {
     let state = lock(&STATE);
     EngineStatus {
         loaded: state.loaded,
-        dll_path: state.dll_path.clone(),
+        engine_path: state.engine_path.clone(),
         error: state.error.clone(),
     }
 }
@@ -129,12 +129,12 @@ fn host_exe_path(override_path: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 /// 启动引擎宿主进程并等待就绪。幂等（已就绪时直接返回 Ok）。
-pub fn start(dll_path: &Path) -> Result<(), String> {
-    start_with_host(dll_path, None)
+pub fn start() -> Result<(), String> {
+    start_with_host(None)
 }
 
 /// 与 [`start`] 相同，但允许显式指定宿主 exe（集成测试用）。
-pub fn start_with_host(dll_path: &Path, host_exe: Option<&Path>) -> Result<(), String> {
+pub fn start_with_host(host_exe: Option<&Path>) -> Result<(), String> {
     if ALIVE.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -153,7 +153,6 @@ pub fn start_with_host(dll_path: &Path, host_exe: Option<&Path>) -> Result<(), S
     let mut command = Command::new(&host_exe);
     command
         .arg("--engine-host")
-        .env("GB05_ABOOT_DLL", dll_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -194,7 +193,7 @@ pub fn start_with_host(dll_path: &Path, host_exe: Option<&Path>) -> Result<(), S
                     Some("ready") => {
                         let result = if value.get("ok").and_then(Value::as_bool) == Some(true) {
                             Ok(value
-                                .get("dllPath")
+                                .get("enginePath")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_string())
@@ -275,10 +274,10 @@ pub fn start_with_host(dll_path: &Path, host_exe: Option<&Path>) -> Result<(), S
         .map_err(|err| format!("无法创建宿主日志线程：{err}"))?;
 
     match ready_rx.recv_timeout(READY_TIMEOUT) {
-        Ok(Ok(dll_path)) => {
+        Ok(Ok(engine_path)) => {
             ALIVE.store(true, Ordering::SeqCst);
-            set_state(true, Some(dll_path.clone()), None);
-            eprintln!("[aboot-client] 引擎宿主就绪：{dll_path}");
+            set_state(true, Some(engine_path.clone()), None);
+            eprintln!("[aboot-client] 引擎宿主就绪：{engine_path}");
             Ok(())
         }
         Ok(Err(error)) => {
@@ -421,7 +420,7 @@ pub fn shutdown() {
     set_state(false, None, None);
 }
 
-/// 供状态检查使用：记录一次外部错误（例如找不到 DLL）。
+/// 供状态检查使用：记录一次外部错误（例如宿主进程启动失败）。
 pub fn record_load_error(message: impl Into<String>) {
     let message = message.into();
     eprintln!("[aboot-client] {message}");

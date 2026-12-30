@@ -57,7 +57,7 @@ const meta = computed<PhaseMeta>(() => {
         badge: "启动引擎",
         tone: "starting",
         title: "引擎启动中",
-        description: "正在装载 aboot.dll 并进入 upgrade 模式，请稍候…",
+        description: "正在启动原生协议引擎并进入 upgrade 模式，请稍候…",
       };
     case "waiting-device":
       return {

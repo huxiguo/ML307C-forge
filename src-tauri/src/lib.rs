@@ -3,9 +3,9 @@
 //! 负责启动并管理「引擎宿主进程」、把引擎回调事件映射为前端约定的
 //! `aboot-event` 结构，并向前端暴露烧录相关命令。
 //!
-//! 引擎（`aboot.dll`）不直接加载在主进程：厂商 DLL 在 WebView2 进程内初始化
-//! 会触发 STATUS_ACCESS_VIOLATION（实测），因此由 `--engine-host` 模式的
-//! 子进程加载，主进程通过管道与之通信（见 [`engine_client`] / [`engine_host`]）。
+//! 烧录引擎为纯 Rust 原生实现（不再加载 `aboot.dll`），但仍运行在独立宿主
+//! 进程中（`--engine-host`）：串口/设备线程与 WebView2 UI 隔离，设备异常不会
+//! 影响界面。主进程通过管道与宿主通信（见 [`engine_client`] / [`engine_host`]）。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +14,14 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::{Emitter, Manager, RunEvent};
 
+pub mod events;
+pub mod fastboot;
+pub mod package;
+pub mod ptable;
+pub mod session;
+pub mod sparse;
+pub mod smux;
+pub mod serial;
 pub mod engine;
 pub mod engine_client;
 pub mod engine_host;
@@ -211,8 +219,9 @@ fn driver_search_dirs(app: &tauri::AppHandle) -> Vec<PathBuf> {
 // 启动 / 退出
 // ---------------------------------------------------------------------------
 
-/// 启动引擎宿主：设置事件监听器 → 解析 DLL 路径 → 启动 `--engine-host` 子进程。
-/// DLL 缺失时只记录错误，不阻止应用启动（`engine_status.loaded = false`）。
+/// 启动引擎宿主：设置事件监听器 → 启动 `--engine-host` 子进程（内置原生
+/// Aboot 协议引擎，不再依赖 `aboot.dll`）。启动失败时只记录错误，不阻止应用
+/// 启动（`engine_status.loaded = false`）。
 ///
 /// 诊断开关：设置环境变量 `GB05_DISABLE_ENGINE=1` 可跳过引擎（排查 UI 问题）。
 fn setup_engine(app: &tauri::AppHandle) {
@@ -237,21 +246,10 @@ fn setup_engine(app: &tauri::AppHandle) {
         }
     }));
 
-    let resource_dir = app.path().resource_dir().ok();
-    match engine::resolve_dll_path(resource_dir.as_deref()) {
-        Some(dll_path) => {
-            eprintln!("[aboot] 使用引擎 DLL：{}", dll_path.display());
-            if let Err(err) = engine_client::start(&dll_path) {
-                eprintln!("[aboot] 引擎宿主启动失败：{err}");
-                engine_client::record_load_error(err);
-            }
-        }
-        None => {
-            engine_client::record_load_error(
-                "未找到 aboot.dll。请将 aboot.dll 放到应用目录 / resources 目录，\
-                 或设置 GB05_ABOOT_DLL 环境变量。",
-            );
-        }
+    eprintln!("[aboot] 使用内置原生 Aboot 协议引擎");
+    if let Err(err) = engine_client::start() {
+        eprintln!("[aboot] 引擎宿主启动失败：{err}");
+        engine_client::record_load_error(err);
     }
 }
 

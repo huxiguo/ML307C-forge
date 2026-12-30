@@ -12,9 +12,9 @@ const props = defineProps<{
   isMock: boolean;
 }>();
 
-const dllLabel = computed(() => {
-  if (props.engine.dllPath) return displayPath(props.engine.dllPath);
-  return props.engine.error ?? "未找到 aboot.dll";
+const engineLabel = computed(() => {
+  if (props.engine.enginePath) return displayPath(props.engine.enginePath);
+  return props.engine.error ?? "内置烧录引擎未启动";
 });
 
 const driverLabel = computed(() => {
@@ -29,10 +29,10 @@ const packageLabel = computed(() => displayPath(props.preview?.path) || "未选�
 <template>
   <footer class="statusbar">
     <div class="status-left">
-      <span class="status-item" :class="{ bad: !engine.loaded }" :title="dllLabel">
+      <span class="status-item" :class="{ bad: !engine.loaded }" :title="engineLabel">
         <AppIcon name="chip" :size="12" />
-        <span class="status-key">DLL</span>
-        <span class="status-value mono">{{ ellipsisMiddle(dllLabel, 44) }}</span>
+        <span class="status-key">引擎</span>
+        <span class="status-value mono">{{ ellipsisMiddle(engineLabel, 44) }}</span>
       </span>
       <span class="status-sep" />
       <span class="status-item" :title="driverLabel">

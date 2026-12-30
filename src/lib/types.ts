@@ -129,7 +129,8 @@ export type EngineEvent =
 /** 引擎状态：engine_status。 */
 export interface EngineStatus {
   loaded: boolean;
-  dllPath: string | null;
+  /** 内置原生引擎的显示名称（旧版本为 aboot.dll 路径）。 */
+  enginePath: string | null;
   error: string | null;
 }
 

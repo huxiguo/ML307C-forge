@@ -1,0 +1,198 @@
+[
+   {
+      "command" : "require",
+      "group" : "0",
+      "name" : "product",
+      "value" : "arom|arom-tiny"
+   },
+   {
+      "command" : "require",
+      "group" : "0",
+      "name" : "version",
+      "value" : "0.5"
+   },
+   {
+      "command" : "require",
+      "group" : "0",
+      "name" : "version-bootrom",
+      "value" : "2019.01.15"
+   },
+   {
+      "command" : "progress",
+      "group" : "0",
+      "name" : "weight",
+      "value" : 21054862
+   },
+   {
+      "command" : "call",
+      "group" : "0",
+      "image" : "preboot.img"
+   },
+   {
+      "command" : "call",
+      "group" : "0",
+      "image" : "flasher.img"
+   },
+   {
+      "command" : "partition",
+      "group" : "0",
+      "image" : "flashinfo.bin"
+   },
+   {
+      "command" : "partition",
+      "group" : "0",
+      "image" : "partition.bin"
+   },
+   {
+      "command" : "flash",
+      "group" : "1",
+      "image" : "bootloader.ubi",
+      "partition" : "bootloader",
+      "weight" : 237568
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "partition.bin",
+      "partition" : "ptable",
+      "weight" : 6284
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "fwcerts.bin",
+      "partition" : "fwcerts",
+      "weight" : 14324
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "ReliableData.bin",
+      "partition" : "rd",
+      "weight" : 131072
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "apn.bin",
+      "partition" : "apn",
+      "weight" : 50116
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "cp.bin",
+      "partition" : "cp",
+      "weight" : 6463488
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "dsp.bin",
+      "partition" : "dsp",
+      "weight" : 1995082
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "rf.bin",
+      "partition" : "rfbin",
+      "weight" : 40960
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "oemapp.bin",
+      "partition" : "oemapp",
+      "weight" : 2097152
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "logo.bin",
+      "partition" : "logo",
+      "weight" : 131072
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "logo_bin.bin",
+      "partition" : "logo_bin",
+      "weight" : 262144
+   },
+   {
+      "command" : "flash",
+      "group" : "8",
+      "image" : "usr_fs.bin",
+      "partition" : "usr_fs",
+      "weight" : 2097152
+   },
+   {
+      "command" : "flash",
+      "group" : "9",
+      "image" : "usr_backup_fs.bin",
+      "partition" : "usr_backup_fs",
+      "weight" : 2097152
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "Resource.irf",
+      "partition" : "tts_resource",
+      "weight" : 1089536
+   },
+   {
+      "command" : "flash",
+      "group" : "2",
+      "image" : "updater.bin",
+      "partition" : "updater",
+      "weight" : 135168
+   },
+   {
+      "command" : "erase",
+      "group" : "6",
+      "partition" : "flash_nv",
+      "productionOnly" : true,
+      "weight" : 131072
+   },
+   {
+      "command" : "erase",
+      "group" : "7",
+      "partition" : "usr_space",
+      "productionOnly" : true,
+      "weight" : 262144
+   },
+   {
+      "command" : "erase",
+      "group" : "3",
+      "partition" : "fota_param",
+      "weight" : 12288
+   },
+   {
+      "command" : "erase",
+      "group" : "3",
+      "partition" : "fota_pkg",
+      "weight" : 2621440
+   },
+   {
+      "command" : "erase",
+      "group" : "4",
+      "partition" : "nvm",
+      "productionOnly" : true,
+      "weight" : 1048576
+   },
+   {
+      "command" : "erase",
+      "group" : "5",
+      "partition" : "factory_a",
+      "productionOnly" : true,
+      "weight" : 65536
+   },
+   {
+      "command" : "erase",
+      "group" : "5",
+      "partition" : "factory_b",
+      "productionOnly" : true,
+      "weight" : 65536
+   }
+]

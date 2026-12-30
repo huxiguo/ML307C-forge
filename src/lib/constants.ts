@@ -19,7 +19,7 @@ export const MAX_RENDERED_LOGS = 1400;
 /** 各阶段对应的步骤索引（0..4）。 */
 export const STEPS = [
   { title: "选择固件包", hint: "解析下载清单" },
-  { title: "引擎就绪", hint: "aboot.dll 已装载" },
+  { title: "引擎就绪", hint: "原生协议引擎已就绪" },
   { title: "等待设备", hint: "监听 USB 下载口" },
   { title: "写入镜像", hint: "擦除 / 写入 / 校验" },
   { title: "烧录完成", hint: "设备启动" },

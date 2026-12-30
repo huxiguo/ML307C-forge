@@ -91,7 +91,7 @@ if (import.meta.env.DEV) {
       <span class="banner-icon"><AppIcon name="alert-triangle" :size="16" /></span>
       <div class="banner-copy">
         <b>引擎未加载 · 无法开始烧录</b>
-        <span>{{ engine.error ?? "未找到 aboot.dll，请确认安装目录或设置 GB05_ABOOT_DLL 环境变量。" }}</span>
+        <span>{{ engine.error ?? "内置烧录引擎未启动，请点击「重新检测」或重启应用。" }}</span>
       </div>
       <button type="button" class="btn btn-ghost btn-sm" @click="loadEngineStatus(true)">
         <AppIcon name="refresh" :size="14" /> 重新检测

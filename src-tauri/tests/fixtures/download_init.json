@@ -1,0 +1,495 @@
+{
+  "commands": [
+    {
+      "command": "require",
+      "group": "0",
+      "image": null,
+      "name": "product",
+      "value": "arom|arom-tiny"
+    },
+    {
+      "command": "require",
+      "group": "0",
+      "image": null,
+      "name": "version",
+      "value": "0.5"
+    },
+    {
+      "command": "require",
+      "group": "0",
+      "image": null,
+      "name": "version-bootrom",
+      "value": "2019.01.15"
+    },
+    {
+      "command": "progress",
+      "group": "0",
+      "image": null,
+      "name": "weight",
+      "value": 21054862
+    },
+    {
+      "command": "call",
+      "group": "0",
+      "image": "preboot.img",
+      "imageSize": 25776,
+      "version-bootrom": null
+    },
+    {
+      "command": "call",
+      "group": "0",
+      "image": "flasher.img",
+      "imageSize": 47960,
+      "version-bootrom": null
+    },
+    {
+      "command": "partition",
+      "group": "0",
+      "image": "flashinfo.bin",
+      "imageSize": 1008,
+      "version-bootrom": null
+    },
+    {
+      "command": "partition",
+      "group": "0",
+      "image": "partition.bin",
+      "imageSize": 2188,
+      "version-bootrom": null
+    },
+    {
+      "command": "flash",
+      "group": "1",
+      "image": "bootloader.ubi",
+      "imageSize": 90112,
+      "partition": "bootloader",
+      "version-bootrom": null,
+      "weight": 237568
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "partition.bin",
+      "imageSize": 2188,
+      "partition": "ptable",
+      "version-bootrom": null,
+      "weight": 6284
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "fwcerts.bin",
+      "imageSize": 2036,
+      "partition": "fwcerts",
+      "version-bootrom": null,
+      "weight": 14324
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "ReliableData.bin",
+      "imageSize": 65536,
+      "partition": "rd",
+      "version-bootrom": null,
+      "weight": 131072
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "apn.bin",
+      "imageSize": 17348,
+      "partition": "apn",
+      "version-bootrom": null,
+      "weight": 50116
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "cp.bin",
+      "imageSize": 3231744,
+      "partition": "cp",
+      "version-bootrom": null,
+      "weight": 6463488
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "dsp.bin",
+      "imageSize": 995658,
+      "partition": "dsp",
+      "version-bootrom": null,
+      "weight": 1995082
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "rf.bin",
+      "imageSize": 20480,
+      "partition": "rfbin",
+      "version-bootrom": null,
+      "weight": 40960
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "oemapp.bin",
+      "imageSize": 1048576,
+      "partition": "oemapp",
+      "version-bootrom": null,
+      "weight": 2097152
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "logo.bin",
+      "imageSize": 65536,
+      "partition": "logo",
+      "version-bootrom": null,
+      "weight": 131072
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "logo_bin.bin",
+      "imageSize": 131072,
+      "partition": "logo_bin",
+      "version-bootrom": null,
+      "weight": 262144
+    },
+    {
+      "command": "flash",
+      "group": "8",
+      "image": "usr_fs.bin",
+      "imageSize": 1048576,
+      "partition": "usr_fs",
+      "version-bootrom": null,
+      "weight": 2097152
+    },
+    {
+      "command": "flash",
+      "group": "9",
+      "image": "usr_backup_fs.bin",
+      "imageSize": 1048576,
+      "partition": "usr_backup_fs",
+      "version-bootrom": null,
+      "weight": 2097152
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "Resource.irf",
+      "imageSize": 544768,
+      "partition": "tts_resource",
+      "version-bootrom": null,
+      "weight": 1089536
+    },
+    {
+      "command": "flash",
+      "group": "2",
+      "image": "updater.bin",
+      "imageSize": 4096,
+      "partition": "updater",
+      "version-bootrom": null,
+      "weight": 135168
+    },
+    {
+      "command": "erase",
+      "group": "6",
+      "image": null,
+      "partition": "flash_nv",
+      "productionOnly": true,
+      "weight": 131072
+    },
+    {
+      "command": "erase",
+      "group": "7",
+      "image": null,
+      "partition": "usr_space",
+      "productionOnly": true,
+      "weight": 262144
+    },
+    {
+      "command": "erase",
+      "group": "3",
+      "image": null,
+      "partition": "fota_param",
+      "weight": 12288
+    },
+    {
+      "command": "erase",
+      "group": "3",
+      "image": null,
+      "partition": "fota_pkg",
+      "weight": 2621440
+    },
+    {
+      "command": "erase",
+      "group": "4",
+      "image": null,
+      "partition": "nvm",
+      "productionOnly": true,
+      "weight": 1048576
+    },
+    {
+      "command": "erase",
+      "group": "5",
+      "image": null,
+      "partition": "factory_a",
+      "productionOnly": true,
+      "weight": 65536
+    },
+    {
+      "command": "erase",
+      "group": "5",
+      "image": null,
+      "partition": "factory_b",
+      "productionOnly": true,
+      "weight": 65536
+    }
+  ],
+  "event": 1,
+  "partitions": [
+    {
+      "depth": 0,
+      "name": "all",
+      "size": 16777216,
+      "start": 0,
+      "type": "group",
+      "vsize": 16777216,
+      "vstart": 4294967295
+    },
+    {
+      "depth": 1,
+      "name": "external",
+      "size": 16777216,
+      "start": 0,
+      "type": "flash",
+      "vsize": 16777216,
+      "vstart": 2147483648
+    },
+    {
+      "depth": 2,
+      "name": "bootloader",
+      "size": 147456,
+      "start": 0,
+      "type": "ubi",
+      "vsize": 147456,
+      "vstart": 2147483648
+    },
+    {
+      "depth": 2,
+      "name": "system",
+      "size": 4431872,
+      "start": 147456,
+      "type": "part",
+      "vsize": 4431872,
+      "vstart": 2147631104
+    },
+    {
+      "depth": 3,
+      "name": "ptable",
+      "size": 4096,
+      "start": 147456,
+      "type": "raw",
+      "vsize": 2188,
+      "vstart": 2147631104
+    },
+    {
+      "depth": 3,
+      "name": "fwcerts",
+      "size": 12288,
+      "start": 151552,
+      "type": "raw",
+      "vsize": 2036,
+      "vstart": 2147635200
+    },
+    {
+      "depth": 3,
+      "name": "rd",
+      "size": 65536,
+      "start": 163840,
+      "type": "raw",
+      "vsize": 65536,
+      "vstart": 2147647488
+    },
+    {
+      "depth": 3,
+      "name": "apn",
+      "size": 32768,
+      "start": 229376,
+      "type": "raw",
+      "vsize": 17348,
+      "vstart": 2147713024
+    },
+    {
+      "depth": 3,
+      "name": "cp",
+      "size": 3231744,
+      "start": 262144,
+      "type": "raw",
+      "vsize": 3231744,
+      "vstart": 2147745792
+    },
+    {
+      "depth": 3,
+      "name": "dsp",
+      "size": 999424,
+      "start": 3493888,
+      "type": "raw",
+      "vsize": 995658,
+      "vstart": 2150977536
+    },
+    {
+      "depth": 3,
+      "name": "rfbin",
+      "size": 20480,
+      "start": 4493312,
+      "type": "raw",
+      "vsize": 20480,
+      "vstart": 2151976960
+    },
+    {
+      "depth": 3,
+      "name": "logo",
+      "size": 65536,
+      "start": 4513792,
+      "type": "raw",
+      "vsize": 65536,
+      "vstart": 2151997440
+    },
+    {
+      "depth": 2,
+      "name": "reserved",
+      "size": 4038656,
+      "start": 4579328,
+      "type": "raw",
+      "vsize": 4038656,
+      "vstart": 2152062976
+    },
+    {
+      "depth": 2,
+      "name": "usr_fs",
+      "size": 1048576,
+      "start": 8617984,
+      "type": "raw",
+      "vsize": 1048576,
+      "vstart": 2156101632
+    },
+    {
+      "depth": 2,
+      "name": "usr_backup_fs",
+      "size": 1048576,
+      "start": 9666560,
+      "type": "raw",
+      "vsize": 1048576,
+      "vstart": 2157150208
+    },
+    {
+      "depth": 2,
+      "name": "logo_bin",
+      "size": 131072,
+      "start": 10715136,
+      "type": "raw",
+      "vsize": 131072,
+      "vstart": 2158198784
+    },
+    {
+      "depth": 2,
+      "name": "flash_nv",
+      "size": 131072,
+      "start": 10846208,
+      "type": "raw",
+      "vsize": 131072,
+      "vstart": 2158329856
+    },
+    {
+      "depth": 2,
+      "name": "usr_space",
+      "size": 262144,
+      "start": 10977280,
+      "type": "raw",
+      "vsize": 262144,
+      "vstart": 2158460928
+    },
+    {
+      "depth": 2,
+      "name": "tts_resource",
+      "size": 544768,
+      "start": 11239424,
+      "type": "raw",
+      "vsize": 544768,
+      "vstart": 2158723072
+    },
+    {
+      "depth": 2,
+      "name": "fota_param",
+      "size": 12288,
+      "start": 11784192,
+      "type": "raw",
+      "vsize": 12288,
+      "vstart": 2159267840
+    },
+    {
+      "depth": 2,
+      "name": "updater",
+      "size": 131072,
+      "start": 11796480,
+      "type": "raw",
+      "vsize": 4096,
+      "vstart": 2159280128
+    },
+    {
+      "depth": 2,
+      "name": "fota_pkg",
+      "size": 2621440,
+      "start": 11927552,
+      "type": "raw",
+      "vsize": 2621440,
+      "vstart": 2159411200
+    },
+    {
+      "depth": 2,
+      "name": "nvm",
+      "size": 1048576,
+      "start": 14548992,
+      "type": "raw",
+      "vsize": 1048576,
+      "vstart": 2162032640
+    },
+    {
+      "depth": 2,
+      "name": "oemapp",
+      "size": 1048576,
+      "start": 15597568,
+      "type": "raw",
+      "vsize": 1048576,
+      "vstart": 2163081216
+    },
+    {
+      "depth": 2,
+      "name": "factory",
+      "size": 131072,
+      "start": 16646144,
+      "type": "part",
+      "vsize": 131072,
+      "vstart": 2164129792
+    },
+    {
+      "depth": 3,
+      "name": "factory_a",
+      "size": 65536,
+      "start": 16646144,
+      "type": "raw",
+      "vsize": 65536,
+      "vstart": 2164129792
+    },
+    {
+      "depth": 3,
+      "name": "factory_b",
+      "size": 65536,
+      "start": 16711680,
+      "type": "raw",
+      "vsize": 65536,
+      "vstart": 2164195328
+    }
+  ]
+}

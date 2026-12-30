@@ -21,8 +21,8 @@ const driverOpen = ref(false);
 const driverWrap = ref<HTMLDivElement | null>(null);
 
 const engineTitle = computed(() => {
-  if (props.engine.loaded) return props.engine.dllPath ?? "aboot.dll 已加载";
-  return props.engine.error ?? "未找到 aboot.dll";
+  if (props.engine.loaded) return props.engine.enginePath ?? "原生协议引擎已就绪";
+  return props.engine.error ?? "内置烧录引擎未启动";
 });
 
 const driverPlatform = computed(() => {

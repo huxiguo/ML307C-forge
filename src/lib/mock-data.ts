@@ -107,7 +107,7 @@ export const MOCK_DRIVER_INFO: DriverInfo = {
   platform: "x64",
 };
 
-export const MOCK_ENGINE_DLL = "mock://aboot.dll";
+export const MOCK_ENGINE_PATH = "内置 Aboot 协议引擎（原生）";
 
 /** 这些命令会被 mock 引擎用于生成「真实可信」的日志。 */
 export function findCommand(commands: CommandItem[], command: string, partition?: string): CommandItem | undefined {

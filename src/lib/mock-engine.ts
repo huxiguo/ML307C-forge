@@ -348,7 +348,7 @@ export class MockEngine {
   }
 
   /** 引擎状态（mock 永远就绪）。 */
-  status(): { loaded: boolean; dllPath: string; error: null } {
-    return { loaded: true, dllPath: "mock://aboot.dll", error: null };
+  status(): { loaded: boolean; enginePath: string; error: null } {
+    return { loaded: true, enginePath: "内置 Aboot 协议引擎（原生）", error: null };
   }
 }

@@ -37,9 +37,7 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "resources/aboot.dll",
-      "resources/drivers/**/*",
-      "resources/sdk/**/*"
+      "resources/drivers/**/*"
     ]
   }
 }
