@@ -99,17 +99,23 @@ Host                          Device
 |---|---|
 | `getvar:<name>` | 读取变量，返回 `OKAY<payload>`；用于 `product`/`version`/`max-download-size`/`partition-type:<part>` 等 |
 | `progress:<8 hex>` | 设置设备侧进度总量（`%08x`，小写）；设备之后用 `PROG` 百分比汇报 |
-| `download:<8 hex size>` | 请求发送 size 字节；设备回 `DATA<hex size>`（或 `OKAY`）；随后主机发送原始字节，设备回 `OKAY` 结束 |
+| `download:<8 hex size>` | 请求发送 size 字节；设备回 `DATA<hex size>`（或 `OKAY`）；随后主机按协商 MTU 封装为 `ABOOT_DATA` 帧发送原始字节，设备回 `OKAY` 结束 |
 | `verify` | 校验已下载镜像 |
 | `call` / `nop` | 执行已下载 preboot/flasher；旧 BootROM 用 `call`，新 AROM-TINY-BOOT2（≥2021.01.17）用 `nop` |
 | `partition` | 将已下载的分区表写入设备 |
 | `erase:<partition>` | 擦除分区 |
 | `flash:<partition>` | 将已下载的 sparse 块写入分区（设备保留跨块已写数据） |
 | `complete` | 等待后台擦除/写入完成；可能耗时数秒 |
-| `reboot` / `go` | 复位 / 启动系统（完成后动作） |
+| `disconnect` | 原厂 flasher 支持的延迟复位命令；当前“完成后重启”实验路径不发送它，见 §4.10 |
+| `go` | 启动新写入的系统（显式选择“启动系统”时使用） |
 | `fuse` | 熔丝编程（下载后执行；见 §8 限制） |
 
-超时：普通命令 20 s（厂商 9 s 左右）；`complete` 180 s；`reboot`/`go` 5–10 s。
+超时：普通命令 20 s（厂商 9 s 左右）；`complete` 180 s；最终 `AT+RESET` 等待端口断开最多 3 s，
+`go` 最多等待 3 s。
+
+镜像发送以 64 KiB 为一组提交给 SMUX；SMUX 仍按协商 MTU（原厂 flasher 通常为 1024）切成相同的
+`ABOOT_DATA` 帧，再把多帧合并为约 64 KiB（以完整帧为边界）的系统/USB 写入。这样不改变线上协议，同时避免每
+1 KiB 调用一次串口写入造成吞吐量下降。
 
 ## 4. 命令规划与执行顺序
 
@@ -121,7 +127,9 @@ Host                          Device
 2. 跳过禁用组；对**被跳过的** `flash`/`erase`/`fuse` 命令累加 `weight` 得到 `disabled_weight`。
 3. 保留的 `progress` 命令：`value = 原 value - disabled_weight`（饱和减法）；该值即总进度权重；
    若没有 `progress` 命令则回退为保留的 `flash`/`erase`/`fuse` 权重之和。
-4. 命令表末尾追加 `reboot`（`options.reboot`）与 `go`（`options.autoBoot`）。
+4. 命令表末尾追加调度标记 `reboot`（`options.reboot`）与 `go`（`options.autoBoot`）。其中
+   `reboot` 不会作为普通 fastboot 文本命令或 ABOOT_CMD 发给设备，只表示 `complete` 后执行
+   原始 `AT+RESET` 重启实验流程。
 5. 进度事件 `progress` 为“累计权重”：设备 `PROG n` → `total_weight * n / 100`；每完成一个
    `flash`/`erase` 命令也会推进到对应累计权重，最终保证到达 `total_weight`。
 
@@ -199,9 +207,22 @@ getvar:platform
 
 1. 日志 `waiting for all operations to complete`；发送 `complete` → `OKAY`
    （允许较长等待，超时 180 s）。
-2. 若需要：`Rebooting...` → `reboot`；`Booting...` → `go`（均在 `complete` 之后）。
-3. 日志 `all finished. total time: x.xxx s`；设备状态置为 `SUCCEEDED`，进度补到总权重。
-4. 任意命令失败：日志 `failed: <reason>`，设备状态 `FAILED`；用户停止则静默退出。
+2. 若选择“完成后重启”：日志 `Rebooting...`、`sending raw AT command: AT+RESET`，随后绕过
+   SMUX / `ABOOT_CMD` 封包，直接把 `AT+RESET\r\n` 写到当前已打开的串口，并保持该端口打开最多
+   3 s。真实重启会令 USB CDC 端口消失，因此只有读到 `LinkEvent::Closed`（端口断开）才输出
+   `AT+RESET completed: device disconnected (reboot observed)` 并算成功。3 s 内仍保持连接则报
+   “未观察到设备断开，无法确认已重启”，设备状态为 `FAILED`；不会仅凭字节已写入而误报成功。
+
+   这是针对当前固件收尾行为的实验路径，不是原厂 `libaboot` 的重启实现：原厂工具的选择器只把
+   `options.reboot` 交给引擎，官方文档描述为烧录完成后板卡自动重启。GB05 改为直接验证
+   `AT+RESET` 能否经同一个 COM 口生效。因此成功前提是新写入的固件在 `complete` 后已由 AT
+   解释器处理该串口；若新固件仍停留在 flasher / ABOOT 模式，超时报错会明确暴露这一点，需要在
+   真机上决定是否先用 `go` 启动系统或恢复其他复位时序。实现不发送 `disconnect`，也不把 ABOOT
+   `reboot → OKAY` 当作真实复位。
+3. 若显式选择“启动系统”：`Booting...` → `go`。收到 `OKAY` 或观察到设备断开才算成功；静默
+   超时会报告“未确认启动”。
+4. 日志 `all finished. total time: x.xxx s`；设备状态置为 `SUCCEEDED`，进度补到总权重。
+5. 任意命令失败：日志 `failed: <reason>`，设备状态 `FAILED`；用户停止则静默退出。
 
 ## 5. 固件包格式
 
@@ -320,7 +341,9 @@ ZIP 根目录：
 
 - 已通过：协议核心单测、包解析与 oracle 逐字段对比（30 命令/27 分区）、sparse 16 项
   不变量与 trace 对齐、SMUX 23 项（含精确握手字节序列、MTU 切块、mock 设备）、
-  端到端 `flash_session`（模拟设备全流程：require/progress/call/partition/flash/erase/complete/reboot）、
+  端到端 `flash_session`（模拟设备全流程：require/progress/call/partition/flash/erase/complete，
+  并验证完整 `AT+RESET\r\n` 原始写入及由端口断开确认重启）、
   原生引擎与宿主进程集成测试、前端 `vue-tsc` + Vite 构建。
 - **未在真实硬件上验证**：本开发机无 ASR 设备；真实设备的时序、AT 回退、多设备并行、
-  `fuse`/旧包兼容等需在硬件上最终确认。首次上机建议先用开发模式 + 单分区包验证。
+  `AT+RESET` 收尾复位、`fuse`/旧包兼容等需在硬件上最终确认。首次上机建议先用开发模式 +
+  单分区包验证。

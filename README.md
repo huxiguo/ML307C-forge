@@ -36,6 +36,26 @@ pnpm tauri dev
 
 ### 构建安装包
 
+推荐直接在项目根目录运行一键打包：
+
+```powershell
+pnpm package:win
+```
+
+该命令会先构建，再把安装包和便携版统一放到 `release/`，不需要再到 `target` 里找：
+
+- `release/GB05-Forge-1.0.0-x64-setup.exe`：NSIS 安装包（推荐给普通用户）
+- `release/GB05-Forge-1.0.0_x64_en-US.msi`：MSI 安装包
+- `release/GB05-Forge-1.0.0-x64-portable.zip`：便携版压缩包
+- `release/GB05-Forge-1.0.0-portable/`：解压后的便携版目录
+- `release/GB05-Forge-1.0.0-SHA256SUMS.txt`：上述文件的校验值
+
+以后发版时，同时修改 `package.json`、`src-tauri/Cargo.toml` 和
+`src-tauri/tauri.conf.json` 中的版本号，再运行一次该命令即可；发布到 GitHub/Gitee 时上传
+`release/` 根目录里的安装包、便携版 ZIP 和校验文件。
+
+只构建、不整理到 `release/` 时仍可运行：
+
 ```powershell
 pnpm tauri build
 ```
@@ -45,7 +65,7 @@ pnpm tauri build
 - MSI：`src-tauri/target/release/bundle/msi/GB05 Forge_1.0.0_x64_en-US.msi`
 - NSIS 安装包：`src-tauri/target/release/bundle/nsis/GB05 Forge_1.0.0_x64-setup.exe`
 - 便携版：把 `gb05-forge.exe` 与 `resources/`（USB 驱动）放在同一文件夹即可直接运行；
-  本机已生成示例 `release/GB05-Forge-1.0.0/`（仅含 USB 驱动，不再包含引擎 DLL）。
+  执行一键打包后可直接使用 `release/GB05-Forge-1.0.0-portable/`（仅含 USB 驱动，不再包含引擎 DLL）。
 - 安装包/便携版运行时都会启动 `--engine-host` 引擎宿主子进程（无窗口），任务管理器中会看到
   两个 `gb05-forge.exe`，属正常现象。
 
@@ -96,7 +116,8 @@ VC++ 运行库等任何东西。
 4. **让设备进入下载模式**：按住 `USB_DOWNLOAD`（或 `UART_DOWNLOAD`）键不松，同时上电 / 复位。
    工具识别到 COM 口后会自动启用并开始写入；日志里能看到 `new device arrived`、`enabling device`、`fire device`、逐分区 `Erasing / Writing / OK`。
 5. **完成后**：设备状态变为「已完成」，日志出现 `all finished. total time: xx.xxx s`。
-   若勾选「完成后重启」，设备会自动重启进入系统。
+   若勾选「完成后重启」，工具会在 `complete` 后直接发送原始 `AT+RESET` 命令；只有观察到
+   设备端口断开、确认发生复位后才算成功。
 
 > 不想按键？勾选「AT 回退」后，工具会向已开机的设备发送 `AT$MYDOWNLOAD=1` / `AT+QDOWNLOAD=1`
 > 尝试让设备自行重启进入下载模式；待设备重新枚举为 BootROM 口后自动接管。
@@ -109,7 +130,7 @@ VC++ 运行库等任何东西。
 | 仅 USB 设备 | 开 | 开：只显示并自动接管通过 USB 身份识别的 ASR BootROM 口，无关 COM/CH340 串口不会成为设备；关：未知 UART/USB 串口会先做 SMUX 协议握手，成功后才进入设备列表。 |
 | 自动启用 | 开 | 设备出现后自动接管烧录；关闭后需在设备卡片上手动点「启用」。 |
 | AT 回退 | 关 | 对已开机设备发送 AT 命令尝试进入下载模式。 |
-| 完成后重启 | 关 | 烧录成功后自动复位设备；下拉框可选「无动作 / 重启 / 启动系统」。 |
+| 完成后重启 | 关 | 烧录成功后向当前串口直接发送 `AT+RESET\r\n`，等待端口断开确认复位；3 秒内未断开则报失败。下拉框可选「无动作 / 重启 / 启动系统」。 |
 | 波特率 | 115200 | UART 模式使用；「仅 USB 设备」开启时禁用。 |
 | 显示日志 | 开 | 关闭后日志控制台不追加新日志（不影响引擎）。 |
 | 保存日志 | 关 | 会话结束后把日志保存为 `.log` 文件。 |
@@ -230,6 +251,14 @@ docs/engine-integration.md         原生引擎集成、事件契约与测试说
 
 **Q：AT 回退没有生效？**
 AT 回退依赖设备固件支持 `AT$MYDOWNLOAD=1` / `AT+QDOWNLOAD=1`。发送后需等待设备重新枚举为下载口；若 4 秒后原端口仍存在，界面会恢复为「在线」并记录日志，可检查接线/固件后重试。
+
+**Q：「完成后重启」是否成功怎么判断？**
+该选项不走 ABOOT 的 `reboot` / `disconnect`，而是在 `complete` 成功后把
+`AT+RESET\r\n` 作为未封装的原始字节写到同一个串口，并保持端口打开最多 3 秒等待设备断开。
+日志出现 `sending raw AT command: AT+RESET` 后，只有看到
+`AT+RESET completed: device disconnected (reboot observed)` 才表示检测到复位；超时会记录
+“未观察到设备断开，无法确认已重启”并把本次烧录标为失败。该实验路径要求写入的新固件在
+烧录收尾时已能通过当前串口接收 AT 指令，最终效果仍需在真机上确认。
 
 **Q：旧版固件包或 `fuse` 命令？**
 当前实现面向 CRANE 新格式 BTPA 与现有发布包；旧版 `all/part` 分区表转换与 `fuse` 镜像的 `0x20` 字段改写尚未实现，遇到时会记录日志/报错。详见 [`docs/protocol.md`](docs/protocol.md) §8。

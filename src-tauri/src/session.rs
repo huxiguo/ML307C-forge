@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::engine::StartOptions;
 use crate::events::{self, DeviceView};
-use crate::fastboot::{FastbootClient, LogSink, ProgressSink};
+use crate::fastboot::{CompletionOutcome, FastbootClient, LogSink, ProgressSink};
 use crate::identity::{self, IdentityAllocator};
 use crate::package;
 use crate::package::PackagePreview;
@@ -593,13 +593,24 @@ pub fn execute_plan(
     if want_reboot {
         let started_reboot = Instant::now();
         ctx.log("Rebooting...");
-        client.reboot()?;
+        // Experimental post-flash reset: bypass ABOOT framing and send the
+        // firmware's AT reset command directly on the already-open COM port.
+        // Success is reported only after the port really goes away, which is
+        // the observable evidence that the chip reset/re-enumerated.
+        ctx.log("sending raw AT command: AT+RESET");
+        client.reset_via_at()?;
+        ctx.log("AT+RESET completed: device disconnected (reboot observed)");
         ctx.log(ok_line(started_reboot));
     }
     if want_go {
         let started_go = Instant::now();
         ctx.log("Booting...");
-        client.go()?;
+        match client.go()? {
+            CompletionOutcome::Acknowledged => {}
+            CompletionOutcome::Disconnected => {
+                ctx.log("device disconnected while booting (boot/re-enumeration observed)");
+            }
+        }
         ctx.log(ok_line(started_go));
     }
 

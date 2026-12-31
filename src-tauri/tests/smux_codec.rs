@@ -616,8 +616,8 @@ fn mock_device_handshake_commands_and_mtu_chunking() {
     let joined: Vec<u8> = frames.iter().flat_map(|f| f.payload.iter().copied()).collect();
     assert_eq!(joined, data);
 
-    // Coalescing: 1 command frame = 1 write; 5 data frames (1032 encoded bytes
-    // each, batch limit 4096) are packed into 4 + 1 = 2 writes.
+    // Coalescing: the command is one write; all five data frames are below the
+    // 64 KiB batch limit and therefore share one OS/USB write.
     let after = conn.stats();
     assert_eq!(
         after.frames_written - before.frames_written,
@@ -626,8 +626,8 @@ fn mock_device_handshake_commands_and_mtu_chunking() {
     );
     assert_eq!(
         after.transport_writes - before.transport_writes,
-        3,
-        "expected 1 write for the command and 2 coalesced writes for the data"
+        2,
+        "expected 1 write for the command and 1 coalesced write for the data"
     );
     // Command: 1 + 2 + 14 + 1 = 18 bytes. Data: 4 * (1024 + 4) + (904 + 4) = 5020.
     assert_eq!(
