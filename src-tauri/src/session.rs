@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::engine::StartOptions;
 use crate::events::{self, DeviceView};
-use crate::fastboot::{CompletionOutcome, FastbootClient, LogSink, ProgressSink};
+use crate::fastboot::{FastbootClient, LogSink, ProgressSink};
 use crate::identity::{self, IdentityAllocator};
 use crate::package;
 use crate::package::PackagePreview;
@@ -79,8 +79,7 @@ fn production_only(command: &Value) -> bool {
 // Plan (filtering + progress weight)
 // ---------------------------------------------------------------------------
 
-/// Execution plan after applying `disabledGroups` / `productionMode` and
-/// appending the synthetic `reboot` / `go` commands requested by options.
+/// Execution plan after applying `disabledGroups` / `productionMode`.
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub commands: Vec<Value>,
@@ -96,8 +95,6 @@ pub struct Plan {
 /// * The `progress` command's weight is reduced by the weights of the skipped
 ///   `flash` / `erase` / `fuse` commands so the device reports progress
 ///   relative to what is actually executed.
-/// * `reboot` / `go` commands are appended at the end when requested by
-///   options (`completion = reboot | boot`).
 pub fn build_plan(commands: &[Value], options: &StartOptions) -> Plan {
     let mut disabled: HashSet<String> = options
         .disabled_groups
@@ -150,13 +147,6 @@ pub fn build_plan(commands: &[Value], options: &StartOptions) -> Plan {
         .sum();
     let total_weight = progress_total.unwrap_or(fallback_weight);
 
-    if options.reboot {
-        kept.push(json!({ "command": "reboot" }));
-    }
-    if options.auto_boot {
-        kept.push(json!({ "command": "go" }));
-    }
-
     Plan {
         commands: kept,
         total_weight,
@@ -165,7 +155,7 @@ pub fn build_plan(commands: &[Value], options: &StartOptions) -> Plan {
 
 pub const RUNTIME_IDENTITY_IMAGE: &str = "__gb05_devcfg.bin";
 
-/// 把本次会话生成的编号镜像作为最后一个写入步骤，排在固件之后、重启之前。
+/// 把本次会话生成的编号镜像作为最后一个写入步骤，排在固件之后。
 ///
 /// 该命令由工具强制加入，不依赖固件 ZIP 的组选择；权重为 0，因此不改变
 /// 固件包原有进度总量。
@@ -174,16 +164,8 @@ pub fn with_identity_command(mut plan: Plan) -> Plan {
         !(matches!(field_str(command, "command").as_str(), "flash" | "erase")
             && field_str(command, "partition") == identity::PARTITION_NAME)
     });
-    let mut position = plan.commands.len();
-    while position > 0 {
-        let kind = field_str(&plan.commands[position - 1], "command");
-        if !matches!(kind.as_str(), "reboot" | "go") {
-            break;
-        }
-        position -= 1;
-    }
     plan.commands.insert(
-        position,
+        plan.commands.len(),
         json!({
             "command": "flash",
             "group": "0",
@@ -328,8 +310,8 @@ fn is_crane_new_bootrom(bootrom: &str, boot2: &str) -> bool {
 
 /// Execute the plan against a connected device.
 ///
-/// On success this sends the final `complete` command, performs any requested
-/// reboot/boot action, logs `all finished. total time: ...`, and returns.
+/// On success this sends the final `complete` command, logs
+/// `all finished. total time: ...`, and returns.
 /// On failure it returns a readable error; the caller marks the device failed.
 pub fn execute_plan(
     client: &mut FastbootClient,
@@ -338,8 +320,6 @@ pub fn execute_plan(
 ) -> Result<(), String> {
     let started = Instant::now();
     let mut completed_weight: u64 = 0;
-    let mut want_reboot = false;
-    let mut want_go = false;
 
     // Vendor engine issues three getvars before the command list and calls it
     // "get bootrom info" (no OKAY line is logged for it).
@@ -560,15 +540,6 @@ pub fn execute_plan(
                     (ctx.progress)(completed_weight);
                 }
             }
-            "reboot" => {
-                ctx.log("processing command [reboot]");
-                ctx.log("scheduled reboot command to be run after all finished");
-                want_reboot = true;
-            }
-            "go" => {
-                ctx.log("processing command [go]");
-                want_go = true;
-            }
             "complete" => {
                 // Always issued once at the end; ignore duplicates in the list.
             }
@@ -589,30 +560,6 @@ pub fn execute_plan(
     ctx.log("waiting for all operations to complete");
     client.complete()?;
     ctx.log(ok_line(started_complete));
-
-    if want_reboot {
-        let started_reboot = Instant::now();
-        ctx.log("Rebooting...");
-        // Experimental post-flash reset: bypass ABOOT framing and send the
-        // firmware's AT reset command directly on the already-open COM port.
-        // Success is reported only after the port really goes away, which is
-        // the observable evidence that the chip reset/re-enumerated.
-        ctx.log("sending raw AT command: AT+RESET");
-        client.reset_via_at()?;
-        ctx.log("AT+RESET completed: device disconnected (reboot observed)");
-        ctx.log(ok_line(started_reboot));
-    }
-    if want_go {
-        let started_go = Instant::now();
-        ctx.log("Booting...");
-        match client.go()? {
-            CompletionOutcome::Acknowledged => {}
-            CompletionOutcome::Disconnected => {
-                ctx.log("device disconnected while booting (boot/re-enumeration observed)");
-            }
-        }
-        ctx.log(ok_line(started_go));
-    }
 
     ctx.log(format!(
         "all finished. total time: {:.3}s",
@@ -641,7 +588,7 @@ pub struct SessionParams {
     pub package_path: String,
     /// Parsed package (commands + partitions).
     pub preview: PackagePreview,
-    /// Start options (filtering, AT fallback, completion actions, ...).
+    /// Start options (filtering, AT fallback, production mode, ...).
     pub options: StartOptions,
     /// 进程内编号分配器；每次新的握手尝试调用一次。
     pub identity: Option<Arc<IdentityAllocator>>,
@@ -1027,24 +974,28 @@ mod tests {
     }
 
     #[test]
-    fn plan_honours_disabled_groups_and_appends_completion_commands() {
+    fn plan_honours_disabled_groups_and_ignores_ui_completion_payload() {
         let commands = vec![
             command(r#"{"command":"progress","group":"0","name":"weight","value":1000}"#),
             command(r#"{"command":"flash","group":"2","partition":"cp","image":"cp.bin","weight":600}"#),
             command(r#"{"command":"erase","group":"3","partition":"fota_param","weight":100}"#),
             command(r#"{"command":"erase","group":"9","partition":"usr_fs","productionOnly":true,"weight":200}"#),
         ];
-        let mut opts = options();
-        opts.disabled_groups = vec!["2".to_string()];
-        opts.reboot = true;
-        opts.auto_boot = true;
+        // The frontend keeps its completion selector. Its serialized fields
+        // are intentionally unknown to the backend and must not alter the plan.
+        let opts: StartOptions = serde_json::from_value(json!({
+            "disabledGroups": ["2"],
+            "reboot": true,
+            "autoBoot": true
+        }))
+        .unwrap();
         let plan = build_plan(&commands, &opts);
         let kinds: Vec<String> = plan
             .commands
             .iter()
             .map(|c| field_str(c, "command"))
             .collect();
-        assert_eq!(kinds, vec!["progress", "erase", "reboot", "go"]);
+        assert_eq!(kinds, vec!["progress", "erase"]);
         // disabled: group 2 (600) and group 9 (productionOnly, 200) => 1000 - 800
         let progress = plan
             .commands
@@ -1056,15 +1007,12 @@ mod tests {
     }
 
     #[test]
-    fn identity_flash_is_forced_after_firmware_and_before_reboot() {
+    fn identity_flash_is_forced_after_firmware() {
         let commands = vec![
             command(r#"{"command":"flash","group":"1","partition":"bootloader","image":"a.bin","weight":10}"#),
             command(r#"{"command":"flash","group":"2","partition":"user_app","image":"b.bin","weight":20}"#),
         ];
-        let options = StartOptions {
-            reboot: true,
-            ..StartOptions::default()
-        };
+        let options = StartOptions::default();
         let before = build_plan(&commands, &options);
         let original_weight = before.total_weight;
         let plan = with_identity_command(before);
@@ -1074,10 +1022,9 @@ mod tests {
             .map(|item| (field_str(item, "command"), field_str(item, "partition")))
             .collect();
         assert_eq!(plan.total_weight, original_weight);
-        assert_eq!(plan.commands.len(), 4);
+        assert_eq!(plan.commands.len(), 3);
         assert_eq!(field_str(&plan.commands[2], "partition"), "devcfg");
         assert_eq!(field_str(&plan.commands[2], "image"), RUNTIME_IDENTITY_IMAGE);
-        assert_eq!(field_str(&plan.commands[3], "command"), "reboot");
         assert!(kinds.iter().any(|(kind, _)| kind == "flash"));
     }
 

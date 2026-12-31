@@ -105,10 +105,6 @@ pub struct StartOptions {
     #[serde(default)]
     pub at_fallback: bool,
     #[serde(default)]
-    pub reboot: bool,
-    #[serde(default)]
-    pub auto_boot: bool,
-    #[serde(default)]
     pub production_mode: bool,
     #[serde(default)]
     pub enable_once: bool,
@@ -130,8 +126,6 @@ impl Default for StartOptions {
             usb_only: false,
             usb_auto_enable: false,
             at_fallback: false,
-            reboot: false,
-            auto_boot: false,
             production_mode: false,
             enable_once: false,
             disabled_groups: Vec::new(),

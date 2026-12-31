@@ -25,7 +25,7 @@
 | `src-tauri/src/events.rs` | 全局事件监听器与 event 0/2/3/4/5/6 JSON 构造 |
 | `src-tauri/src/serial.rs` | 串口枚举（`PortInfo`/`list_ports`/`locationInfo`）、`TransportIo`、真实串口 `SerialTransport`、内存管道 `MemoryPort`/`memory_pair` |
 | `src-tauri/src/smux.rs` | SMUX 帧编解码、前导握手状态机、读线程 `SmuxConnection`、`fastboot::Link` 适配 `SmuxLink`、`MockSmuxDevice` |
-| `src-tauri/src/fastboot.rs` | 类 fastboot 命令/响应客户端（`getvar`/`download`/`complete`/`go`、`INFO`/`PROG`/`FAIL`/`DATA` 解析、超时；`complete` 后以原始 `AT+RESET\r\n` 实验重启并用端口断开确认） |
+| `src-tauri/src/fastboot.rs` | 类 fastboot 命令/响应客户端（`getvar`/`download`/`complete`、`INFO`/`PROG`/`FAIL`/`DATA` 解析、超时） |
 | `src-tauri/src/session.rs` | 命令过滤与进度权重（`build_plan`）、命令执行器（`execute_plan`）、单设备会话生命周期（`run_session`） |
 | `src-tauri/src/package.rs` | ZIP 固件包解析、`image`/`imageSize`/`version-bootrom` 补全、镜像读取 |
 | `src-tauri/src/ptable.rs` | BTPA 分区表解析与 CRC 校验 |
@@ -75,8 +75,8 @@ JSON Lines 协议：
 | `get_trainings()` | 触发 event 4（端口顺序） |
 | `write_text_file` / `driver_info` | 日志导出 / USB 驱动信息 |
 
-`StartOptions` 字段：`baudRate`、`usbOnly`、`usbAutoEnable`、`atFallback`、`reboot`、
-`autoBoot`、`productionMode`、`enableOnce`、`disabledGroups`。
+`StartOptions` 字段：`baudRate`、`usbOnly`、`usbAutoEnable`、`atFallback`、
+`productionMode`、`enableOnce`、`disabledGroups`。前端仍保留的完成动作字段不会进入后端选项，也不会改变烧录计划。
 
 事件映射（`lib.rs::map_event`）：
 
@@ -116,7 +116,7 @@ enable_internal(path)
   ├─ AT 口 + atFallback → gb05-at-<path> 线程发 AT 命令
   └─ 否则 → gb05-session-<path> 线程 run_session：
         开串口 → 日志 → 握手（6s 超时，失败重试）→ RUNNING
-        → execute_plan → complete → raw AT+RESET + disconnect observed / go → SUCCEEDED/FAILED
+        → execute_plan → complete → finalize → SUCCEEDED/FAILED
 
 stop_download
   ├─ 置 running=false，取走 watcher/会话/设备
@@ -149,7 +149,7 @@ cargo test                                  # 全部 Rust 测试（lib + 集成 
 | `tests/package_parse.rs` | 34 项：ZIP 解析、命令补全、`partition.bin`、与 oracle（命令/分区逐字段）对比、`read_image` |
 | `tests/sparse_build.rs` | 16 项：sparse/resparse 不变量、真实镜像、旧包 3 块 trace 对齐 |
 | `tests/smux_codec.rs` | 23 项：帧编码向量、精确握手字节序列、MTU 切块、转义、链路丢失、mock 设备、FastbootClient 往返 |
-| `tests/flash_session.rs` | 1 项端到端：内存模拟设备 + 完整会话（require/progress/call/partition/flash 多块/erase/complete，随后校验原始 `AT+RESET\r\n` 写入及端口断开确认，并核对命令流、数据长度、进度、事件） |
+| `tests/flash_session.rs` | 1 项端到端：内存模拟设备 + 完整会话（require/progress/call/partition/flash 多块/erase/complete，并校验 `complete` 是最后一个后端动作，核对命令流、数据长度、进度、事件） |
 | `tests/native_engine.rs` | 1 项：引擎 API 全生命周期（init/status/open_package/start/get_trainings/enable/stop/shutdown + 事件） |
 | `tests/engine_host.rs` | 1 项：真实 `gb05-forge.exe --engine-host` 子进程 + `engine_client` JSON Lines 往返 |
 | doctest | package / smux 示例 |

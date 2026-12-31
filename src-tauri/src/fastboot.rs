@@ -5,7 +5,7 @@
 //! * Commands are ASCII text sent as SMUX `ABOOT_CMD` (type 3) frames, e.g.
 //!   `getvar:max-download-size`, `progress:01413a8e`, `download:00004648`,
 //!   `verify`, `call`, `partition`, `erase:bootloader`, `flash:cp`,
-//!   `complete`, `reboot`.
+//!   `complete`.
 //! * Image data is sent as SMUX `ABOOT_DATA` (type 4) frames right after the
 //!   device acknowledged `download:<8 hex size>` with `DATA<hex size>`.
 //! * Device responses are text lines with a 4-byte status prefix:
@@ -45,13 +45,6 @@ pub enum LinkEvent {
 pub trait Link: Send {
     /// Send one command line as an `ABOOT_CMD` frame.
     fn send_command(&mut self, command: &str) -> Result<(), String>;
-    /// Write unframed bytes to the underlying transport.
-    ///
-    /// Used only by the post-flash `AT+RESET` experiment. Links which cannot
-    /// carry raw bytes reject the write instead of wrapping it as a command.
-    fn send_raw(&mut self, _data: &[u8]) -> Result<(), String> {
-        Err("raw transport writes are not supported by this link".to_string())
-    }
     /// Send image data as `ABOOT_DATA` frames (splitting according to MTU).
     fn send_data(&mut self, data: &[u8]) -> Result<(), String>;
     /// Submit image data without forcing the transport to drain at the end.
@@ -95,27 +88,6 @@ pub const COMPLETE_TIMEOUT: Duration = Duration::from_secs(180);
 /// than the vendor tool despite producing the same wire frames.
 pub const DATA_SUBMIT_BYTES: usize = 64 * 1024;
 
-/// Maximum time to wait for a final reset/boot acknowledgement or disconnect.
-/// Normal devices either ACK or disconnect almost immediately; a longer wait
-/// only delays this diagnostic and the compatibility fallback.
-pub const POWER_ACTION_ACK_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Raw AT command tried for the experimental post-flash reset path.
-///
-/// It deliberately has no SMUX/SLIP wrapper: after `complete`, the bytes are
-/// written straight to the open serial port and must be consumed by the
-/// firmware's AT interpreter.
-pub const AT_RESET_COMMAND: &[u8] = b"AT+RESET\r\n";
-
-/// How long to keep the port open after writing `AT+RESET`.
-///
-/// A real chip reset tears down USB CDC, so link closure is the positive
-/// indication that the command took effect. Staying connected is reported as
-/// failure instead of being counted as a successful reboot.
-pub const AT_RESET_OBSERVE_TIMEOUT: Duration = Duration::from_secs(3);
-
-const RESPONSE_TIMEOUT_PREFIX: &str = "等待设备响应超时";
-const DEVICE_DISCONNECTED_PREFIX: &str = "设备连接已断开";
 /// Polling granularity while waiting for a response.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 
@@ -126,16 +98,6 @@ pub enum Status {
     Okay(String),
     /// `DATA<hex size>`.
     Data(u64),
-}
-
-/// How a final power action was observed to take effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompletionOutcome {
-    /// The device positively acknowledged the command.
-    Acknowledged,
-    /// The transport closed, which is expected when the device resets or
-    /// re-enumerates before it can send the acknowledgement.
-    Disconnected,
 }
 
 /// Fastboot protocol client over a [`Link`].
@@ -270,89 +232,6 @@ impl FastbootClient {
             Status::Okay(_) => Ok(()),
             Status::Data(_) => Err("unexpected DATA response to complete".to_string()),
         }
-    }
-
-    /// Send one final power action and classify its result.
-    ///
-    /// Only a positive acknowledgement or an observed transport disconnect is
-    /// success. A device which stays connected and silent is not considered
-    /// rebooted; the old implementation incorrectly turned that timeout into
-    /// `OKAY`.
-    fn power_action(
-        &mut self,
-        command: &str,
-        label: &str,
-    ) -> Result<CompletionOutcome, String> {
-        self.link.send_command(command)?;
-        let timeout = self.timeout.min(POWER_ACTION_ACK_TIMEOUT);
-        match self.wait_status(None, timeout) {
-            Ok(Status::Okay(_)) => Ok(CompletionOutcome::Acknowledged),
-            Ok(Status::Data(_)) => {
-                Err(format!("unexpected DATA response to {command}"))
-            }
-            Err(err) => {
-                if self.cancelled() || err == "stopped" {
-                    Err("stopped".to_string())
-                } else if err.starts_with(RESPONSE_TIMEOUT_PREFIX) {
-                    Err(format!("设备仍在运行但未确认{label}：{err}"))
-                } else if err.starts_with(DEVICE_DISCONNECTED_PREFIX) {
-                    // The reset path often wins the race against the command's
-                    // OKAY frame. Losing the link here is positive evidence
-                    // that the device reset/re-enumerated.
-                    Ok(CompletionOutcome::Disconnected)
-                } else {
-                    Err(err)
-                }
-            }
-        }
-    }
-
-    /// Ask the device to boot the newly flashed system.
-    pub fn go(&mut self) -> Result<CompletionOutcome, String> {
-        self.power_action("go", "启动")
-    }
-
-    /// Send `AT+RESET` directly over the serial transport and wait until the
-    /// device disconnects.
-    ///
-    /// This intentionally bypasses the flasher command protocol. Keep the port
-    /// open while waiting so the OS can deliver the complete line; a chip reset
-    /// normally removes the USB CDC device and turns the reader into a
-    /// [`LinkEvent::Closed`]. No disconnect within the timeout means the
-    /// command was not confirmed, even if the driver accepted the bytes.
-    pub fn reset_via_at(&mut self) -> Result<(), String> {
-        if self.cancelled() {
-            return Err("stopped".to_string());
-        }
-        self.link.send_raw(AT_RESET_COMMAND)?;
-
-        let observe_for = self.timeout.min(AT_RESET_OBSERVE_TIMEOUT);
-        let deadline = Instant::now() + observe_for;
-        while Instant::now() < deadline {
-            if self.cancelled() {
-                return Err("stopped".to_string());
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let slice = remaining.min(Duration::from_millis(50));
-            match self.link.recv(slice) {
-                Ok(Some(LinkEvent::Closed(_))) => return Ok(()),
-                Ok(Some(event)) => {
-                    // Drain any flasher logs/responses already in flight. A
-                    // normal AT "OK" is raw text and is intentionally not
-                    // parsed as an ABOOT status line.
-                    let _ = self.handle_link_event(event, None)?;
-                }
-                Ok(None) => {}
-                Err(err) if self.cancelled() || err.contains("stopped") => {
-                    return Err("stopped".to_string())
-                }
-                Err(err) => return Err(format!("AT+RESET 后串口异常断开：{err}")),
-            }
-        }
-        Err(format!(
-            "已发送 AT+RESET，但 {:.1}s 内未观察到设备断开，无法确认已重启",
-            observe_for.as_secs_f64()
-        ))
     }
 
     /// Close the underlying link.
@@ -750,7 +629,6 @@ mod tests {
 
     struct RecordingState {
         commands: Vec<String>,
-        raw_writes: Vec<Vec<u8>>,
         data: Vec<Vec<u8>>,
         flushes: usize,
         timeline: Vec<String>,
@@ -767,7 +645,6 @@ mod tests {
             Self {
                 state: Arc::new(std::sync::Mutex::new(RecordingState {
                     commands: Vec::new(),
-                    raw_writes: Vec::new(),
                     data: Vec::new(),
                     flushes: 0,
                     timeline: Vec::new(),
@@ -781,13 +658,6 @@ mod tests {
     impl Link for RecordingLink {
         fn send_command(&mut self, command: &str) -> Result<(), String> {
             self.state.lock().unwrap().commands.push(command.to_string());
-            if let Some(evts) = self.script.pop_front() {
-                self.events.extend(evts);
-            }
-            Ok(())
-        }
-        fn send_raw(&mut self, data: &[u8]) -> Result<(), String> {
-            self.state.lock().unwrap().raw_writes.push(data.to_vec());
             if let Some(evts) = self.script.pop_front() {
                 self.events.extend(evts);
             }
@@ -855,58 +725,6 @@ mod tests {
                 "flush".to_string(),
             ]
         );
-    }
-
-    #[test]
-    fn at_reset_writes_raw_command_and_requires_port_disconnect() {
-        let link = RecordingLink::new(vec![vec![LinkEvent::Closed(
-            "USB reset / re-enumeration".to_string(),
-        )]]);
-        let state = link.state.clone();
-        let logs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let logs2 = logs.clone();
-        let mut client = FastbootClient::new(
-            Box::new(link),
-            Arc::new(move |line| logs2.lock().unwrap().push(line)),
-            Arc::new(|_| {}),
-            Arc::new(AtomicBool::new(false)),
-        );
-        client.set_timeout(Duration::from_millis(100));
-
-        client.reset_via_at().unwrap();
-        let state = state.lock().unwrap();
-        assert!(state.commands.is_empty(), "AT must not be SMUX/ABOOT framed");
-        assert_eq!(state.raw_writes, vec![b"AT+RESET\r\n".to_vec()]);
-        drop(state);
-        assert!(logs.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn at_reset_without_disconnect_is_not_false_success() {
-        let link = RecordingLink::new(vec![vec![]]);
-        let state = link.state.clone();
-        let mut client = FastbootClient::new(
-            Box::new(link),
-            Arc::new(|_| {}),
-            Arc::new(|_| {}),
-            Arc::new(AtomicBool::new(false)),
-        );
-        client.set_timeout(Duration::from_millis(25));
-
-        let err = client.reset_via_at().unwrap_err();
-        assert!(err.contains("未观察到设备断开"), "{err}");
-        assert_eq!(
-            state.lock().unwrap().raw_writes,
-            vec![b"AT+RESET\r\n".to_vec()]
-        );
-    }
-
-    #[test]
-    fn silent_go_is_an_error_not_false_success() {
-        let (mut client, _) = client(vec![vec![]]);
-        client.set_timeout(Duration::from_millis(20));
-        let err = client.go().unwrap_err();
-        assert!(err.contains("未确认启动"), "{err}");
     }
 
     #[test]

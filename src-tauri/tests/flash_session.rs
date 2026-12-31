@@ -6,7 +6,7 @@
 //!
 //! package parse → plan filtering → preamble/SMUX handshake → `require` /
 //! `progress` / `call` / `partition` / `flash` (sparse chunking + ubi erase) /
-//! `erase` / `complete` / `reboot` → progress + SUCCEEDED event.
+//! `erase` / `complete` → progress + SUCCEEDED event.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -20,7 +20,7 @@ use gb05_forge_lib::engine::StartOptions;
 use gb05_forge_lib::events::{self, DeviceView};
 use gb05_forge_lib::identity::{DeviceIdConfig, IdSegment, IdentityAllocator};
 use gb05_forge_lib::package;
-use gb05_forge_lib::serial::{memory_pair, TransportError, TransportIo};
+use gb05_forge_lib::serial::memory_pair;
 use gb05_forge_lib::session::{run_session, SessionParams};
 use gb05_forge_lib::smux::{Frame, MockDeviceConfig, MockSmuxDevice};
 use serde_json::{Value, json};
@@ -34,43 +34,6 @@ struct TempZip {
 impl Drop for TempZip {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Test transport that models the device-side effect of a raw AT reset:
-/// after the unframed command is written, the USB CDC port disappears.
-struct AtResetTransport {
-    inner: Box<dyn TransportIo>,
-    raw_writes: Arc<Mutex<Vec<Vec<u8>>>>,
-}
-
-impl TransportIo for AtResetTransport {
-    fn read(&self, buf: &mut [u8], timeout: Duration) -> Result<usize, TransportError> {
-        self.inner.read(buf, timeout)
-    }
-
-    fn write_all(&self, data: &[u8]) -> Result<(), TransportError> {
-        if data == b"AT+RESET\r\n" {
-            self.raw_writes.lock().unwrap().push(data.to_vec());
-            self.inner.shutdown();
-            return Ok(());
-        }
-        self.inner.write_all(data)
-    }
-
-    fn flush(&self) -> Result<(), TransportError> {
-        self.inner.flush()
-    }
-
-    fn shutdown(&self) {
-        self.inner.shutdown();
-    }
-
-    fn clone_box(&self) -> Box<dyn TransportIo> {
-        Box::new(Self {
-            inner: self.inner.clone_box(),
-            raw_writes: self.raw_writes.clone(),
-        })
     }
 }
 
@@ -210,7 +173,6 @@ fn handle_command(state: &mut DeviceState, command: &str) -> Vec<Frame> {
                 Frame::aboot_cmd("OKAY"),
             ]
         }
-        "go" => ok("OKAY"),
         other => {
             if let Some(hex) = other.strip_prefix("download:") {
                 let size = usize::from_str_radix(hex, 16).unwrap_or(0);
@@ -276,8 +238,6 @@ fn full_session_against_simulated_device() {
     assert_eq!(preview.bootrom_version, "2019.01.15");
 
     let (client_port, device_port) = memory_pair();
-    let raw_at_writes: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-    let raw_at_writes_for_opener = raw_at_writes.clone();
     let state = Arc::new(Mutex::new(DeviceState::default()));
     let config = MockDeviceConfig::default()
         .with_device_mtu(1024)
@@ -311,16 +271,10 @@ fn full_session_against_simulated_device() {
             .unwrap()
             .take()
             .ok_or_else(|| "test transport already consumed".to_string())?;
-        Ok(Box::new(AtResetTransport {
-            inner: Box::new(port),
-            raw_writes: raw_at_writes_for_opener.clone(),
-        }) as Box<dyn TransportIo>)
+        Ok(Box::new(port) as Box<dyn gb05_forge_lib::serial::TransportIo>)
     });
 
-    let options = StartOptions {
-        reboot: true,
-        ..StartOptions::default()
-    };
+    let options = StartOptions::default();
     let session_device = device_view.clone();
     let identity = Arc::new(
         IdentityAllocator::new(DeviceIdConfig {
@@ -392,12 +346,6 @@ fn full_session_against_simulated_device() {
         "{logs}"
     );
     assert!(logs.contains("waiting for all operations to complete"), "{logs}");
-    assert!(logs.contains("Rebooting..."), "{logs}");
-    assert!(logs.contains("sending raw AT command: AT+RESET"), "{logs}");
-    assert!(
-        logs.contains("AT+RESET completed: device disconnected (reboot observed)"),
-        "{logs}"
-    );
     assert!(logs.contains("all finished. total time:"), "{logs}");
     assert!(logs.contains("device <COM_TEST> is ready to be enabled manually"), "{logs}");
     assert!(logs.contains("#=> [INFO: Complete] all done"), "{logs}");
@@ -466,18 +414,10 @@ fn full_session_against_simulated_device() {
         .iter()
         .position(|command| command == "complete")
         .expect("complete command");
-    // The plan entry named `reboot` is synthetic. After `complete`, the real
-    // reset path writes raw unframed AT bytes; it must not send either an
-    // ABOOT `disconnect` or a fake fastboot `reboot` command.
+    // `complete` is the final backend action: there is no post-flash command
+    // or raw transport traffic after it.
     assert_eq!(complete_index + 1, state.commands.len());
     assert_eq!(state.commands.last().map(String::as_str), Some("complete"));
-    assert!(!state.commands.iter().any(|command| command == "reboot"));
-    assert!(!state.commands.iter().any(|command| command == "disconnect"));
-    assert!(!state.commands.iter().any(|command| command == "go"));
-    assert_eq!(
-        raw_at_writes.lock().unwrap().as_slice(),
-        [b"AT+RESET\r\n".to_vec()]
-    );
 
     drop(state);
     drop(events);

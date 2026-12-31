@@ -2013,36 +2013,6 @@ impl SmuxConnection {
         self.inner.send_command(command).map_err(|err| err.to_string())
     }
 
-    /// Write bytes directly to the serial transport, without SMUX framing.
-    ///
-    /// This is intentionally an escape hatch for the post-flash AT reset
-    /// experiment. The ABOOT session is already complete when it is called;
-    /// the bytes therefore go to the firmware's AT command interpreter rather
-    /// than to the flasher's `ABOOT_CMD` decoder.
-    pub fn send_raw(&self, data: &[u8]) -> Result<(), String> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let _guard = self.inner.lock_write();
-        if self.inner.closed.load(Ordering::SeqCst) {
-            return Err("connection closed".to_string());
-        }
-        self.inner.require_running_mtu().map_err(|err| err.to_string())?;
-        self.inner
-            .io
-            .write_all(data)
-            .map_err(|err| format!("raw transport write failed: {err}"))?;
-        self.inner
-            .stats
-            .bytes_written
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.inner
-            .stats
-            .transport_writes
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
     /// Send image data as SMUX `ABOOT_DATA` (type 4) frames, split to the
     /// negotiated MTU (each frame payload ≤ MTU; empty data sends nothing).
     pub fn send_data(&self, data: &[u8]) -> Result<(), String> {
@@ -2299,16 +2269,6 @@ impl Link for SmuxLink {
             return Err("link closed".to_string());
         }
         self.conn.send_command(command)
-    }
-
-    fn send_raw(&mut self, data: &[u8]) -> Result<(), String> {
-        if self.stop.load(Ordering::SeqCst) {
-            return Err("stopped".to_string());
-        }
-        if self.closed_reported {
-            return Err("link closed".to_string());
-        }
-        self.conn.send_raw(data)
     }
 
     fn send_data(&mut self, data: &[u8]) -> Result<(), String> {
